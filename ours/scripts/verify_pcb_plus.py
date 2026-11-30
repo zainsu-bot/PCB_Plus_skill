@@ -1,0 +1,1113 @@
+"""Offline PCB Plus evidence checks. All distances are mm except native copper primitives (mil)."""
+import argparse
+import csv
+import io
+import json
+import math
+import os
+import stat
+from math import dist, isfinite, radians, tan
+from heapq import heappop, heappush
+import re
+import sys
+from collections import Counter, defaultdict
+from datetime import datetime
+from hashlib import sha256
+from itertools import combinations
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def finite(value):
+    require(type(value) in (int, float) and math.isfinite(value), "invalid finite number")
+    return value
+
+
+def read_json(path):
+    return json.loads(Path(path).read_bytes(), parse_float=lambda s: finite(float(s)), parse_constant=lambda _: finite(float("nan")))
+
+
+def safe_output(path, suffix):
+    target = Path(path).absolute()
+    require(target.suffix.lower() == suffix and not target.exists() and not target.is_symlink(),
+            "output must be a new " + suffix + " file")
+    for parent in target.resolve().parents:
+        require(parent.suffix.lower() not in PROJECT_TYPES, "output inside project directory")
+        try:
+            parent.stat()
+        except FileNotFoundError:
+            continue
+        with os.scandir(parent) as entries:
+            require(not any(Path(e.name).suffix.lower() in PROJECT_TYPES for e in entries),
+                    "output inside project directory")
+    return target
+
+
+PROJECT_TYPES = {".eprj2", ".eprj3", ".epro", ".epro2"}
+STEPS = {
+    "3": ("器件与工程库冻结", "可以开始：库冻结", "请确认库冻结清单"),
+    "4": ("原理图绘制 + ERC 自检", "可以开始：原理图绘制", "转入第 5 步审查"),
+    "5": ("原理图审查与签核", "可以开始：原理图审查", "请确认原理图"),
+    "6": ("板框与机械锁定", "可以开始：板框机械", "请确认板框机械"),
+    "7": ("分区摆件与整板布局评审", "可以开始：摆件", "请确认这一区摆件 / 请确认布局"),
+    "8": ("规则驱动布线 + 铺铜 + DRC", "可以开始：布线", "请确认 PCB"),
+    "9": ("投板资料导出与 DFM 终审", "可以开始：投板资料", "请确认制造文件"),
+}
+
+
+SKILL_ROOT = Path(__file__).resolve().parents[2]
+REPAIR_STAGES = {"3","4","6","7","8"}
+HASH_TAGS = {"sha256","enet-sha256","project-sha256"}
+
+
+def parse_lock(raw):
+    locks = {}
+    for line in raw.decode("utf-8-sig").splitlines():
+        if line.strip() and not line.lstrip().startswith("#"):
+            name, commit = line.split()
+            require(name not in locks and re.fullmatch("[0-9a-f]{40}", commit), "invalid lock")
+            locks[name] = commit
+    require(locks, "empty lock")
+    return locks
+
+
+def validate_entry(entry, locks):
+    require(entry["workflow"]=="7step-v2", "invalid workflow")
+    stage = entry["stage"]
+    standard = STEPS[stage][1]
+    project = Path(entry["project"])
+    require(project.is_absolute(), "invalid project path")
+    hashes = {}
+    for token in filter(None,(s.strip() for s in entry["input"].split(";"))):
+        match = re.fullmatch(r"(project-sha256|enet-sha256|sha256):([0-9a-f]{64})",token)
+        require(match and match[1] not in hashes,"invalid or duplicate input digest")
+        hashes[match[1]] = match[2]
+    require(hashes, "missing input digests")
+    repos = entry["official"]
+    require(isinstance(repos, dict) and repos and all(k in locks and locks[k]==v for k,v in repos.items()),
+            "invalid official commits")
+    at = datetime.fromisoformat(entry["at"].replace("Z","+00:00"))
+    require(at.utcoffset() is not None, "timestamp needs timezone")
+    kind = entry.get("kind","start")
+    quote = entry["quote"]
+    if kind=="start":
+        require(quote==standard, "invalid start quote")
+    else:
+        require(kind=="repair" and stage in REPAIR_STAGES and isinstance(quote,str) and quote.strip()
+                and quote not in {v[1] for v in STEPS.values()}, "invalid repair quote or stage")
+        targets = entry["targets"]
+        require(isinstance(targets,list) and targets and all(isinstance(t,str) and t.strip() for t in targets),
+                "missing repair targets")
+    return project.resolve(), at, hashes
+
+
+def project_hash(project):
+    if project.is_file():
+        return sha256(project.read_bytes()).hexdigest()
+    require(project.is_dir() and project.suffix.lower()==".eprj3","missing or unsupported project")
+    files = []
+    pending = [project]
+    while pending:
+        for path in pending.pop().iterdir():
+            info = path.lstat()
+            require(not path.is_symlink() and not (getattr(info,"st_file_attributes",0) & stat.FILE_ATTRIBUTE_REPARSE_POINT),
+                    "linked project member")
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(path)
+            else:
+                require(stat.S_ISREG(info.st_mode),"unsupported project member")
+                files.append(path.relative_to(project).as_posix())
+    require(files,"empty project directory")
+    digest = sha256()
+    for name in sorted(files):
+        for data in (name.encode("utf8"), (project/name).read_bytes()):
+            digest.update(len(data).to_bytes(8,"big"))
+            digest.update(data)
+    return digest.hexdigest()
+
+
+def verify_inputs(hashes, project, source, tag, enet, evidence):
+    # Each declared role has one source. A generic digest can bind the live
+    # project when it is itself the primary input.
+    if "sha256" in hashes and "enet-sha256" in hashes and enet is None:
+        return {}
+    paths = {}
+    for key in hashes:
+        if key=="project-sha256":
+            paths[key]=project
+        elif key=="enet-sha256" and enet is not None:
+            paths[key]=enet
+        else:
+            paths[key]=source
+    if tag and (tag not in paths or paths[tag]!=source):
+        return {}
+    if tag and any(path==source and key!=tag and key!="project-sha256" for key,path in paths.items()):
+        return {}
+    if source not in paths.values() or (enet and paths.get("enet-sha256")!=enet):
+        return {}
+    if paths.get("project-sha256")!=project and paths.get("sha256")!=project:
+        return {}
+    checked = {key:{"path":str(path),"sha256":evidence[path]} for key,path in paths.items()}
+    if any(checked[key]["sha256"]!=expected for key,expected in hashes.items()):
+        return {}
+    return checked
+
+
+def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SKILL_ROOT/"ours/official.lock"):
+    external = getattr(a, "approvals", None)
+    if external:
+        approvals_path = Path(external).resolve()
+    result = {"ok":False, "verified_inputs":{}, "warnings":[], "approvals_path":str(approvals_path), "lock_path":str(lock_path),
+              "input_file":str(Path(a.input_file).resolve())}
+    try:
+        if external:
+            project = Path(a.project).resolve()
+            require(not approvals_path.is_relative_to(project), "approval ledger inside project")
+        raw = approvals_path.read_bytes()
+        result["approvals_sha256"] = sha256(raw).hexdigest()
+        lock_raw = lock_path.read_bytes()
+        result["lock_sha256"] = sha256(lock_raw).hexdigest()
+        locks = parse_lock(lock_raw)
+        project = Path(a.project)
+        require(project.is_absolute(), "absolute project path required")
+        project = project.resolve(strict=True)
+        evidence = {project:project_hash(project)}
+        result["project_sha256"] = evidence[project]
+        source = Path(a.input_file).resolve(strict=True)
+        enet = Path(a.enet_file).resolve(strict=True) if a.enet_file else None
+        for path in (source,enet):
+            if path is not None and path not in evidence:
+                require(path.is_file(),"input must be a regular file")
+                evidence[path]=sha256(path.read_bytes()).hexdigest()
+        result["computed_input"] = "sha256:"+evidence[source]
+        starts, candidates = [], []
+        entries = json.loads(raw)["entries"]
+        require(isinstance(entries,list), "invalid ledger")
+        for i,entry in enumerate(entries):
+            try:
+                require(isinstance(entry,dict),"invalid entry")
+                if "workflow" not in entry:
+                    continue
+                recorded, at, hashes = validate_entry(entry,locks)
+            except (KeyError,ValueError,TypeError,AttributeError,OSError,RuntimeError) as exc:
+                result["warnings"].append({"index":i,"reason":str(exc)})
+                continue
+            if recorded!=project or entry["stage"]!=a.stage:
+                continue
+            kind = entry.get("kind","start")
+            if kind=="start":
+                starts.append(at)
+            checked = verify_inputs(hashes,project,source,a.input_tag,enet,evidence)
+            if checked and ((a.repair_quote is None and kind=="start") or
+                                    (kind=="repair" and entry["quote"]==a.repair_quote)):
+                candidates.append((at,i,entry,checked))
+        for at,_,entry,checked in sorted(candidates,reverse=True):
+            if a.repair_quote is None or any(start<at for start in starts):
+                return dict(result,ok=True,verified_inputs=checked,stage=a.stage,at=entry["at"],kind=entry.get("kind","start"),
+                            targets=entry.get("targets",[]))
+        result["error"] = "no_matching_v2_approval"
+    except (KeyError,ValueError,TypeError,OSError) as exc:
+        result["error"] = str(exc)
+    return result
+
+
+def gerber_graphics(data):
+    """Count dark strokes, flashes and completed non-degenerate regions in artwork."""
+    counts=Counter()
+    dark=True
+    block=False
+    position=(0,0)
+    mode=2
+    interpolation=1
+    region=None
+    for match in re.finditer(rb"%[^%]*%|[^%*]+\*",data):
+        command=match.group().strip().upper()
+        if command.startswith(b"%"):
+            if command.startswith(b"%SR") and not re.fullmatch(rb"%SR(?:X1Y1(?:I[+-]?(?:0+(?:\.0*)?|\.0+))?(?:J[+-]?(?:0+(?:\.0*)?|\.0+))?)?\*%",command):
+                raise ValueError("unsupported_step_repeat")
+            if command in (b"%LPD*%",b"%LPC*%"):
+                dark=command==b"%LPD*%"
+            if command.startswith(b"%AB"):
+                block=command!=b"%AB*%"
+            continue
+        cmd=command[:-1].strip()
+        if block or re.match(rb"G0?4\b|G0?4(?=[^0-9])",cmd):
+            continue
+        if cmd==b"M02":
+            break
+        if cmd==b"G36":
+            region=[]
+            continue
+        if cmd==b"G37":
+            if dark and region and any(region):
+                counts["region"]+=1
+            region=None
+            continue
+        drawing=re.fullmatch(rb"(?:G0?([123]))?((?:[XYIJ][+-]?\d+)*)?(?:D0?([123]))?",cmd)
+        if not drawing:
+            continue
+        if drawing[1]:
+            interpolation=int(drawing[1])
+        fields={k:int(v) for k,v in re.findall(rb"([XYIJ])([+-]?\d+)",drawing[2] or b"")}
+        if drawing[3]:
+            mode=int(drawing[3])
+        end=(fields.get(b"X",position[0]),fields.get(b"Y",position[1]))
+        arc=interpolation in (2,3) and bool(fields.get(b"I") or fields.get(b"J"))
+        if region is None:
+            if dark and mode==3 and (fields or drawing[3]):
+                counts["flash"]+=1
+            elif dark and mode==1 and (fields or drawing[3]):
+                counts["stroke"]+=1
+        elif mode==2:
+            origin=end
+            first=None
+        elif mode==1 and (end!=position or arc):
+            if not region:
+                origin=position
+                first=None
+            if first is None:
+                first=end
+            area=(first[0]-origin[0])*(end[1]-origin[1])-(first[1]-origin[1])*(end[0]-origin[0])
+            region.append(arc or area!=0)
+        position=end
+    return counts
+
+def verify_artwork(archive,spec,parts):
+    from pathlib import Path
+    files={}
+    for info in archive.infolist():
+        if not info.is_dir():
+            files.setdefault(Path(info.filename).suffix.lower(),[]).append(info)
+    allowed=spec.get("allow_empty_copper",[])
+    if allowed and not spec.get("allow_empty_copper_reason","").strip():
+        raise ValueError("allow_empty_copper_reason required")
+    layers={1:".gtl",2:".gbl",**{i:f".g{i-14}" for i in range(15,45)}}
+    for layer in spec["stackup"]:
+        if not files.get(layers.get(layer)):
+            raise ValueError(f"missing_gerber_copper_layer {layer}")
+    for layer in spec["stackup"]:
+        if any(not gerber_graphics(archive.read(f)) for f in files[layers[layer]]) and layer not in allowed:
+            raise ValueError(f"empty_copper_layer {layer}")
+    expected=Counter()
+    for part in parts:
+        config=spec["components"].get(part["ref"],{})
+        if config.get("dnp") or config.get("bom_exclude"):
+            continue
+        exemptions = config.get("no_paste_pads", {})
+        require(isinstance(exemptions,dict), "invalid no_paste_pads")
+        if exemptions:
+            require(config.get("no_paste_reason","").strip(), "no_paste_reason required")
+        for side,count in exemptions.items():
+            require(side in part["smd_pads"] and type(count) is int and 0<=count<=part["smd_pads"][side],
+                    "invalid no_paste_pads count")
+        expected.update(part["smd_pads"])
+        expected.subtract(exemptions)
+    issues, warnings = [], []
+    diagnostics = issues if spec.get("require_outline_and_drill") is True else warnings
+    if not (files.get(".gko") or files.get(".gm1")):
+        diagnostics.append(["missing_outline_layer"])
+    if not files.get(".drl") and spec.get("allow_no_drill") is not True:
+        diagnostics.append(["missing_drill_file"])
+    for side,ext in [("top",".gtp"),("bottom",".gbp")]:
+        openings=sum(g["flash"]+g["region"] for f in files.get(ext,[])
+                     for g in [gerber_graphics(archive.read(f))])
+        counts = {"expected":expected[side], "observed":openings}
+        if openings<expected[side]:
+            issues.append(["missing_paste_aperture",side,counts])
+        elif openings>expected[side]:
+            warnings.append(["paste_aperture_excess",side,counts])
+    return issues,warnings
+
+
+def placement_export(raw, excluded, columns):
+    if not excluded:
+        return raw
+    delimiter="\t" if "\t" in raw.splitlines()[0] else ","
+    reader=csv.DictReader(io.StringIO(raw),delimiter=delimiter)
+    ref=(columns or {}).get("ref","Designator")
+    if ref not in reader.fieldnames:
+        raise ValueError("unsupported pick-and-place designator column")
+    out=io.StringIO()
+    writer=csv.DictWriter(out,fieldnames=reader.fieldnames,delimiter=delimiter)
+    writer.writeheader()
+    for row in reader:
+        if row[ref].strip() not in excluded:
+            writer.writerow(row)
+    return out.getvalue()
+
+def verify(parts,bom,cpl,columns=None):
+    cols={"ref":"Designator","side":"Layer","angle":"Rotation","x":"Mid X","y":"Mid Y","dnp":"DNP","mpn":"MPN","lcsc":"LCSC",**(columns or {})}
+    issues=[]
+    def decode(contents,kind):
+        if isinstance(contents,bytes):
+            contents=contents.decode("utf16" if contents.startswith((b"\xff\xfe",b"\xfe\xff")) else "utf-8-sig")
+        text=contents.lstrip("\ufeff")
+        rows=csv.DictReader(io.StringIO(text),delimiter="\t" if "\t" in text.split("\n",1)[0] else ",")
+        aliases={"ref":["位号"],"side":["层","层别","面别"],"angle":["角度","旋转"],"x":["中心X","中心 X"],"y":["中心Y","中心 Y"],
+                 "mpn":["Manufacturer Part","制造商料号","制造商编号"],"lcsc":["Supplier Part","供应商料号","供应商编号"],"dnp":["不装配"]}
+        rename={alias:cols[key] for key,names in aliases.items() for alias in names}
+        rows.fieldnames=[rename.get(k.strip(),k.strip()) for k in (rows.fieldnames or [])]
+        required=["ref"]+(["side","angle","x","y"] if kind=="cpl" else [])
+        if any(cols[k] not in (rows.fieldnames or []) for k in required):
+            raise ValueError("unsupported "+kind+" columns")
+        values={}
+        for row in rows:
+            refs = re.findall(r"[^,;\s]+", row[cols["ref"]])
+            if not refs:
+                issues.append([kind,"","duplicate_or_empty"])
+            for ref in refs:
+                if ref in values:
+                    issues.append([kind,ref,"duplicate_or_empty"])
+                values[ref]=row
+        return values
+    b,c=decode(bom,"bom"),decode(cpl,"cpl")
+    assembled={r for r,v in parts.items() if not v.get("dnp") and not v.get("bom_exclude")}
+    for ref in sorted(parts.keys()|b.keys()|c.keys()):
+        if parts.get(ref,{}).get("bom_exclude") and ref in b:
+            issues.append(["bom",ref,"excluded_component"])
+        dnp=b.get(ref,{}).get(cols["dnp"],"").lower().strip()
+        if ref in b and dnp not in ("","0","no","false","1","yes","true","dnp"):
+            issues.append(["bom",ref,"unknown_dnp"])
+        populated=ref in b and dnp not in ("1","yes","true","dnp")
+        if populated!=(ref in assembled) or (ref in b and ref not in parts):
+            issues.append(["bom",ref,"assembly_or_dnp"])
+        if (ref in c)!=(ref in assembled):
+            issues.append(["cpl",ref,"assembly_or_dnp"])
+        if ref in assembled:
+            for field in ("mpn","lcsc"):
+                expected=parts[ref].get(field)
+                actual=b.get(ref,{}).get(cols[field])
+                if not expected or not actual or expected.strip()!=actual.strip():
+                    issues.append(["bom",ref,field])
+        if ref not in assembled or ref not in c:
+            continue
+        part,row=parts[ref],c[ref]
+        side=row[cols["side"]].strip().lower()
+        if part["side"].lower()!={"t":"top","b":"bottom","顶层":"top","底层":"bottom"}.get(side,side):
+            issues.append(["cpl",ref,"side"])
+        for axis in ("x","y"):
+            pos=float(row[cols[axis]].strip().lower().removesuffix("mm"))
+            if not isfinite(pos) or abs(pos-part[axis+"_mm"])>0.010000000001:
+                issues.append(["cpl",ref,axis])
+        if part.get("polarized") or part.get("asymmetric"):
+            angle=float(row[cols["angle"]])
+            if not isfinite(angle) or "pin1_rotation" not in part or abs((angle-part["pin1_rotation"]+180)%360-180)>0.1:
+                issues.append(["cpl",ref,"pin1_rotation"])
+    visual=[{"ref":r,"view":p["side"],"x_mm":p["x_mm"],"y_mm":p["y_mm"],"question":"Confirm pin 1 and polarity against assembly drawing"} for r,p in parts.items()
+            if not p.get("dnp") and not p.get("bom_exclude") and (p.get("polarized") or p.get("asymmetric"))]
+    return {"passed":not issues,"issues":issues,"visual_review":visual}
+
+def convert(value, source, target):
+    return finite(value) * (0.0254 if source == "pcb" else 1 / 0.0254)
+
+
+def ring(source):
+    if len(source)>=6 and source[0]=="R" and all(isinstance(v,(int,float)) for v in source[1:]) and not any(source[5:]):
+        x,y,w,h=source[1:5]
+        return [(x,y),(x+w,y),(x+w,y+h),(x,y+h)]
+    points,curves=polygon_path(source)
+    if curves:
+        raise ValueError("curved polygon requires boundary checks")
+    return points
+
+
+def polygon_path(source):
+    """Return chord vertices and conservative boxes enclosing each arc and chord."""
+    if len(source)<6 or not all(type(v) in (int,float) for v in source[:2]):
+        raise ValueError("unsupported polygon path")
+    pts=[tuple(source[:2])]
+    boxes=[]
+    i=2
+    while i<len(source):
+        cmd=source[i]
+        if cmd in ("L","ARC"):
+            i+=1
+        elif type(cmd) in (int,float) and i>2:
+            cmd="L"
+        else:
+            raise ValueError("unsupported polygon command")
+        count=3 if cmd=="ARC" else 2
+        args=source[i:i+count]
+        if len(args)!=count or not all(type(v) in (float,int) for v in args):
+            raise ValueError("incomplete polygon command")
+        i+=count
+        u,v=args[-2:]
+        if cmd=="ARC":
+            angle=args[0]
+            if not 0<abs(angle)<=180:
+                raise ValueError("unsupported arc sweep")
+            x,y=pts[-1]
+            m=dist((x,y),(u,v))*tan(radians(abs(angle))/4)/2
+            left,right=min(x,u)-m,max(x,u)+m
+            bottom,top=min(y,v)-m,max(y,v)+m
+            boxes.append([(left,bottom),(right,bottom),(right,top),(left,top)])
+        pts.append((u,v))
+    if pts[0]==pts[-1]:
+        pts.pop()
+    if len(pts)<3:
+        raise ValueError("degenerate polygon")
+    return pts,boxes
+
+
+def edges(points):
+    return zip(points,points[1:]+points[:1])
+
+
+def clear_of_circle(a,b,center,radius):
+    dx,dy=b[0]-a[0],b[1]-a[1]
+    t=max(0,min(1,((center[0]-a[0])*dx+(center[1]-a[1])*dy)/(dx*dx+dy*dy)))
+    return dist((a[0]+t*dx,a[1]+t*dy),center)>radius
+
+
+def interior(point,loops):
+    x,y=point
+    return sum((a[1]>y)!=(b[1]>y) and x<(b[0]-a[0])*(y-a[1])/(b[1]-a[1])+a[0]
+               for loop in loops for a,b in edges(loop))%2==1
+
+
+def intersects(a,b,c,d):
+    def turn(p,q,r):
+        return (q[0]-p[0])*(r[1]-p[1])-(q[1]-p[1])*(r[0]-p[0])
+    return (all(max(min(a[i],b[i]),min(c[i],d[i]))<=min(max(a[i],b[i]),max(c[i],d[i])) for i in (0,1))
+            and turn(a,b,c)*turn(a,b,d)<=0 and turn(c,d,a)*turn(c,d,b)<=0)
+
+
+def reference_ok(path, fills, req, plane_layer):
+    continuous=False
+    for fill in fills:
+        if fill["layer"]!=plane_layer or fill["net"]!=req["plane_net"] or not fill["filled"]:
+            continue
+        try:
+            scale=fill.get("unit_mil",1)
+            if scale not in (1,10):
+                continue
+            loops=[]
+            holes=[]
+            boxes=[]
+            for index,s in enumerate(fill["loops"]):
+                if (index>0 and len(s)==10 and s[2]==s[6]=="ARC" and s[3]==s[7]
+                        and abs(s[3])==180 and s[:2]==s[-2:]):
+                    center=tuple(scale*(s[i]+s[i+4])/2 for i in (0,1))
+                    holes.append((center,scale*dist(s[:2],s[4:6])/2))
+                else:
+                    if s and s[0]=="R":
+                        points=ring(s)
+                    else:
+                        points,curves=polygon_path(s)
+                        boxes.extend([[(x*scale,y*scale) for x,y in box] for box in curves])
+                    loops.append([(x*scale,y*scale) for x,y in points])
+        except ValueError:
+            continue
+        if any(interior(p,[box]) for p in path for box in boxes) or any(
+                intersects(a,b,c,d) for a,b in zip(path,path[1:]) for box in boxes for c,d in edges(box)):
+            continue
+        if any(not clear_of_circle(a,b,c,r) for c,r in holes for a,b in zip(path,path[1:])):
+            continue
+        if all(interior(p,loops) for p in path) and not any(intersects(a,b,c,d) for a,b in zip(path,path[1:])
+                for loop in loops for c,d in edges(loop)):
+            continuous=True
+            break
+    return continuous
+
+
+def via_position(via):
+    if "x_mm" in via:
+        return tuple(convert(via[k],"mm","pcb") for k in ("x_mm","y_mm"))
+    return xy([via["x"],via["y"]])
+
+
+def inspect(requests,lines,fills,vias=()):
+    results=[]
+    for req in requests:
+        result={"id":req["id"],"passed":False}
+        graph=defaultdict(list)
+        def grid(point):
+            return tuple(round(v,4) for v in point)
+        start,end=[grid(convert(v,"mm","pcb") for v in req[k]) for k in ("start_mm","end_mm")]
+        segments = defaultdict(list)
+        points = defaultdict(set)
+        layers = {line["layer"] for line in lines if line["net"] == req["net"]}
+        start = (*start, req["layer"])
+        end = (*end, req.get("end_layer", req["layer"]))
+        for node in (start, end):
+            points[node[2]].add(node[:2])
+        other_layer = bool(layers - {req["layer"]})
+        for line in lines:
+            if line["net"] == req["net"]:
+                layer = line["layer"]
+                a,b = map(grid,(line["start"],line["end"]))
+                segments[layer].append((a,b))
+                points[layer].update((a,b))
+        for via in vias:
+            if via["net"] != req["net"]:
+                continue
+            pos = grid(via_position(via))
+            connected = sorted(layers.intersection(via.get("layers", layers)))
+            for layer in connected:
+                points[layer].add(pos)
+            for lower,upper in zip(connected, connected[1:]):
+                p,q = (*pos,lower),(*pos,upper)
+                graph[p].append(q)
+                graph[q].append(p)
+        for layer, pairs in segments.items():
+            for a,b in pairs:
+                length = dist(a,b)
+                if not length:
+                    continue
+                cuts = sorted((*p,layer) for p in points[layer] if
+                              all(min(a[i],b[i])<=p[i]<=max(a[i],b[i]) for i in (0,1))
+                              and abs(turn(a,b,p))<=1e-6*length)
+                for p,q in zip(cuts,cuts[1:]):
+                    graph[p].append(q)
+                    graph[q].append(p)
+        endpoints_supported=start in graph and end in graph and start!=end
+        queue=[(0,start)]
+        parent={start:None}
+        costs={start:0}
+        while queue:
+            length,p=heappop(queue)
+            if length>costs[p]:
+                continue
+            if p==end:
+                break
+            for q in graph[p]:
+                n=length+dist(p[:2],q[:2])
+                if n<costs.get(q,float("inf")):
+                    parent[q],costs[q]=p,n
+                    heappush(queue,(n,q))
+        if end not in parent and "end_layer" not in req:
+            candidates = [p for p in costs if p[:2] == end[:2]]
+            if len(candidates) == 1:
+                end = candidates[0]
+        if end not in parent or start==end:
+            result["reason"]="open_trace_path" if endpoints_supported and not other_layer else "unsupported_multilayer_or_endpoint"
+        else:
+            path=[]
+            p=end
+            while p is not None:
+                path.append(p)
+                p=parent[p]
+            length=convert(costs[end],"pcb","mm")
+            result["length_mm"]=length
+            continuous = True
+            for p,q in zip(path,path[1:]):
+                if p[2] == q[2]:
+                    plane = req.get("plane_layers", {}).get(str(p[2]), req.get("plane_layer"))
+                    if plane is None or plane == p[2] or not reference_ok([p[:2],q[:2]], fills, req, plane):
+                        continuous = False
+                        break
+            result.update(reference_continuous=continuous,passed=continuous and length<=req["max_mm"])
+        results.append(result)
+    return results
+
+
+
+VERSION = "p2a.1"
+TOPICS = {
+    "pins": r"pin\s*(?:configuration|out|description|functions?)",
+    "application": r"(?:typical application|reference circuit)",
+    "package": r"(?:package (?:outline|information|dimensions)|mechanical|card\s*dimensions|physical\s*dimensions|pad\s*(?:assignment|dimensions))",
+    "layout": r"layout (?:guidelines|example|recommendations)",
+}
+
+
+def topic(title):
+    title = re.sub(r"^\s*(?:\d+[.\d]*\s+)?", "", title)
+    if re.search(r"\.{2,}|\s\d+\s*$", title):
+        return None
+    return next((k for k, pattern in TOPICS.items() if re.match(pattern, title, re.I)), None)
+
+
+def outline(reader, nodes):
+    for item in nodes:
+        if isinstance(item, list):
+            yield from outline(reader, item)
+        elif section := topic(item.title):
+            page = reader.get_destination_page_number(item)
+            if page is not None and page >= 0:
+                yield section, page + 1
+
+
+def parse(reader):
+    texts = [page.extract_text() or "" for page in reader.pages]
+    hits = list(outline(reader, reader.outline))
+    captions = {}
+    for page, text in enumerate(texts, 1):
+        lines = text.splitlines()
+        if any(re.fullmatch(r"(?:table of )?contents", s.strip(), re.I) for s in lines):
+            continue
+        for line in lines:
+            if section := topic(line):
+                hits.append((section, page))
+            cap = re.match(r"^\s*(Figure|Table)\s+([\d.-]+)\b", line, re.I)
+            if cap:
+                captions.setdefault((cap[1].lower(), cap[2].rstrip(".")), set()).add(page)
+    selected = []
+    for section in TOPICS:
+        pages = [p for k, p in hits if k == section]
+        if pages and pages[0] not in selected:
+            selected.append(pages[0])
+    for _, page in hits:
+        if page not in selected and len(selected) < 6:
+            selected.append(page)
+    initial = sorted(selected)
+    reasons = {}
+    for page in selected:  # Follow transitive references once per page.
+        targets = set()
+        for number in re.findall(r"\b(?:see|on|refer to)\s+page\s+(\d+)", texts[page-1], re.I):
+            labels = reader.page_labels
+            matches = [i for i,label in enumerate(labels,1) if label == number]
+            targets.update(matches)
+        for kind, number in re.findall(r"\b(figure|table)\s+(\d+(?:[.-]\d+)*)", texts[page-1], re.I):
+            targets.update(captions.get((kind.lower(), number), ()))
+        for dest in sorted(targets - {page}):
+            reasons.setdefault(dest, set()).add(page)
+            if dest not in selected:
+                selected.append(dest)
+    pins, rules = [], []
+    for section, page in sorted(set(hits)):
+        if page not in selected:
+            continue
+        for line in texts[page-1].splitlines():
+            source = {"page": page, "quote": line.strip()}
+            if section == "pins":
+                pin = re.fullmatch(r"\s*(\d+)\s+([A-Z][A-Z0-9_/+-]*)\s*", line)
+                if pin:
+                    pins.append(dict(source, id="pin-"+pin[1], pin=pin[1], name=pin[2]))
+            if section == "layout" and re.search(r"\b(place|keep|must|should|shall)\b", line, re.I):
+                rule = dict(source, id="rule-"+sha256((str(page)+line).encode()).hexdigest()[:12],
+                            authority="manufacturer_required" if re.search(r"\b(must|shall)\b",line,re.I) else "manufacturer_recommended")
+                bound = re.search(r"\b(?:at most|no more than)\s+(\d+(?:\.\d+)?)\s*mm\b", line,re.I)
+                if bound:
+                    rule["max_mm"] = float(bound[1])
+                rules.append(rule)
+    manifest = {"initial": initial, "pages": sorted(selected), "topics": sorted(set(hits)),
+                "references": {p: sorted(v) for p,v in reasons.items()},
+                "status": "sliced" if selected else "insufficient_evidence"}
+    return manifest, pins, rules
+
+
+def requested_pages(value,total):
+    pages=set()
+    if value is not None:
+        for token in value.split(","):
+            match=re.fullmatch(r"([0-9]+)(?:-([0-9]+))?",token.strip())
+            if not match:
+                raise ValueError("invalid --pages range")
+            start=int(match[1])
+            end=int(match[2] or match[1])
+            if not 1<=start<=end<=total:
+                raise ValueError(f"--pages must be within 1-{total} in ascending ranges")
+            pages.update(range(start,end+1))
+    return pages
+
+
+def write_slice(reader,pages,path):
+    from pypdf import PdfWriter
+    writer=PdfWriter()
+    for page in pages:
+        writer.add_page(reader.pages[page-1])
+    writer.write(path)
+
+
+
+
+def slice_pdf(a):
+    from pypdf import PdfReader
+    pdf = Path(a.pdf)
+    reader = PdfReader(pdf)
+    extra = requested_pages(a.pages, len(reader.pages))
+    manifest, pins, rules = parse(reader)
+    pages = sorted(set(manifest["pages"]) | extra)
+    require(pages and all(v.strip() for v in (a.vendor, a.mpn, a.package)), "missing pages or PDF identity")
+    dest = Path(a.out_dir)
+    targets = [safe_output(dest / name, Path(name).suffix) for name in
+               ("slices.pdf", "slices_manifest.json", "pin_truth.json", "layout_rules.json")]
+    dest.mkdir(exist_ok=True, parents=True)
+    manifest.update(pages=pages, status="sliced", vendor=a.vendor, full_mpn=a.mpn,
+                    package=a.package, pdf_sha256=sha256(pdf.read_bytes()).hexdigest())
+    with TemporaryDirectory(dir=dest) as tmp:
+        staged = Path(tmp)
+        write_slice(reader, pages, staged / targets[0].name)
+        for target, data in zip(targets[1:], (manifest, {"candidates": pins, "verified": []},
+                                              {"candidates": rules, "verified": []})):
+            (staged / target.name).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf8")
+        for target in targets:
+            with target.open("xb") as output:
+                output.write((staged / target.name).read_bytes())
+    return {"ok": True, "pages": pages}
+
+
+def near(a,b):
+    if len(a)>len(b):
+        return near(b,a)
+    if len(a)==len(b):
+        return sum(x!=y for x,y in zip(a,b))==1
+    return len(b)==len(a)+1 and any(a==b[:i]+b[i+1:] for i in range(len(b)))
+
+
+def resistance_ohms(text, *, allow_bare_zero=False):
+    text = text.strip()
+    if allow_bare_zero and re.fullmatch(r"0+(?:\.0+)?", text):
+        return 0.0
+    # Remove only documented trailing tolerance/power tokens, preserving spaced units.
+    main = re.sub(r"(?:\s+(?:[±+]?\d+(?:\.\d+)?%|\d+(?:/\d+|\.\d+)?W))+$", "", text, flags=re.I)
+    if re.fullmatch(r"(?:R|RES[_-]?)?(?:01005|0201|0402|0603|0805|1206|1210|1812|2010|2512)", main, re.I):
+        return None
+    rkm = re.fullmatch(r"(\d*)([RKMΩ])(\d+)", main, re.I)
+    if rkm:
+        number = (rkm[1] or "0") + "." + rkm[3]
+        factor = {"R":1, "Ω":1, "K":1e3, "M":1e6}[rkm[2].upper()]
+    else:
+        explicit = re.fullmatch(r"(\d+(?:\.\d+)?|\.\d+)\s*(mΩ|mR|milliohms?|R|Ω|欧(?:姆)?|ohms?|k|kΩ|kR|kohms?|千欧|M|MΩ|MR|Mohms?|兆欧|G|GΩ)", main, re.I)
+        if not explicit:
+            return None
+        number, unit = explicit.groups()
+        if unit in ("mΩ","mR","mr","mω") or unit.lower().startswith("milli"):
+            factor = 0.001
+        elif unit.upper().startswith(("K","千")):
+            factor = 1e3
+        elif unit.upper().startswith(("M","兆")):
+            factor = 1e6
+        elif unit.upper().startswith("G"):
+            factor = 1e9
+        else:
+            factor = 1
+    ohms = float(number) * factor
+    if not math.isfinite(ohms) or (ohms == 0 and re.search(r"[1-9]",number)):
+        return None
+    return ohms
+
+
+def netlist(a):
+    data = read_json(a.netlist)
+    require(isinstance(data,dict) and ("components" in data or isinstance(data.get("parts"),dict)),
+            "JSON component netlist required")
+    parts = data.get("parts", {})
+    nets = defaultdict(set)
+    owners = {}
+    def attach(net,ref,pin):
+        require(isinstance(net,str) and net.strip() and ref and pin, "invalid pin")
+        key = (ref,str(pin))
+        require(key not in owners, "duplicate or conflicting pin")
+        owners[key] = net
+        nets[net].add(key)
+    if "components" in data:
+        for item in data["components"].values():
+            ref = item["props"]["Designator"]
+            require(ref not in parts, "duplicate designator")
+            parts[ref] = item
+            for pin in item["pinInfoMap"].values():
+                if pin["net"]:
+                    attach(pin["net"],ref,pin["number"])
+    else:
+        for name,pins in data["nets"].items():
+            require(isinstance(pins,list) and pins, "net has no pins")
+            for pin in pins:
+                if isinstance(pin,str):
+                    ref,number = re.split(r"[.:]",pin,maxsplit=1)
+                else:
+                    ref,number = pin["ref"],pin["pin"]
+                attach(name,ref,number)
+    require(nets, "empty netlist")
+    issues = []
+    prefixes = tuple(p.strip() for p in (a.allow_single_pin_prefix or "").split(",") if p.strip())
+    for name,pins in nets.items():
+        if len(pins)==1 and not name.startswith(prefixes):
+            issues.append(["single_pin_net",name])
+        if name.upper() in {"FB","COMP","SW"} and len({r for r,p in pins if re.match(r"^(U|IC)\d",r,re.I)})>1:
+            issues.append(["private_net_collision",name])
+    for x,y in combinations(sorted(nets),2):
+        if min(len(nets[x]),len(nets[y]))==1 and near(x,y):
+            issues.append(["near_miss_net_typo",x,y])
+    bridges = defaultdict(set)
+    by_ref = defaultdict(list)
+    for (ref,pin),name in owners.items():
+        by_ref[ref].append(name)
+    allowed = set()
+    for pair in (a.allow_bridged_pair or "").split(","):
+        if pair:
+            names = [v.strip() for v in pair.split(":")]
+            require(len(names)==2 and all(names) and names[0]!=names[1],"invalid bridge pair")
+            allowed.add(frozenset(names))
+    for ref,names in by_ref.items():
+        if len(names)!=2 or names[0]==names[1]:
+            continue
+        if re.fullmatch(r"R\d+",ref,re.I):
+            part = parts.get(ref,{})
+            values = []
+            for props in (part.get("props",{}),part):
+                for key in ("Value","value","LCSC Part Name","Manufacturer Part","DeviceName"):
+                    value = props.get(key)
+                    if isinstance(value,(str,int,float)) and not isinstance(value,bool):
+                        text = str(value).strip()
+                        if text and not text.startswith("={"):
+                            values.append(resistance_ohms(text, allow_bare_zero=key in ("Value","value")))
+            if not values:
+                issues.append(["missing_resistor_value",ref])
+                continue
+            if all(value is None for value in values):
+                issues.append(["unknown_resistor_value",ref])
+                continue
+            if 0.0 not in values:
+                continue
+        elif not re.fullmatch(r"(L|FB|B)\d+",ref,re.I):
+            continue
+        x,y = names
+        bridges[x].add(y)
+        bridges[y].add(x)
+    groups = []
+    remaining = set(bridges)
+    while remaining:
+        queue = [min(remaining)]
+        group = set(queue)
+        while queue:
+            for name in bridges[queue.pop()] - group:
+                group.add(name)
+                queue.append(name)
+        remaining -= group
+        groups.append(sorted(group))
+        if any(frozenset((x,y)) not in allowed for x in group for y in bridges[x]):
+            issues.append(["unapproved_bridged_domain",sorted(group)])
+    return {"ok": not issues, "issues": issues, "bridged_domains": groups}
+
+
+def components(board):
+    parts = board["components"]
+    if isinstance(parts,list):
+        indexed = {p["ref"]:p for p in parts}
+        require(len(indexed)==len(parts),"duplicate component")
+        parts = indexed
+    require(isinstance(parts,dict) and parts, "missing components")
+    return parts
+
+
+def turn(p,q,r):
+    return (q[0]-p[0])*(r[1]-p[1])-(q[1]-p[1])*(r[0]-p[0])
+
+
+def xy(pair):
+    require(len(pair)==2, "two coordinates required")
+    return tuple(finite(v) for v in pair)
+
+
+def angles(path):
+    ranking = []
+    for candidate in read_json(path)["candidates"]:
+        angle = candidate["angle"]
+        lines = [(xy(p),xy(q)) for p,q in candidate["segments"]]
+        require(lines and angle in (0,90,180,270), "invalid orientation candidate")
+        crossings = sum(intersects(p,q,r,s) for (p,q),(r,s) in combinations(lines,2)
+                        if not {p,q}.intersection({r,s}))
+        ranking.append({"angle":angle,"crossings":crossings,
+                        "manhattan_mm":sum(abs(p[0]-q[0])+abs(p[1]-q[1]) for p,q in lines)})
+    require(ranking and len({r["angle"] for r in ranking})==len(ranking), "duplicate or missing orientation")
+    return sorted(ranking,key=lambda r:(r["crossings"],r["manhattan_mm"],r["angle"]))
+
+
+def placement(a):
+    board = read_json(a.current)
+    parts = components(board)
+    issues = []
+    if a.locked_baseline:
+        locked = components(read_json(a.locked_baseline))
+        for ref in sorted(locked.keys() | parts.keys()):
+            if ref in locked and ref in parts:
+                old,new = locked[ref],parts[ref]
+                sides = [p.get("side",p.get("layer")) for p in (old,new)]
+                require(all(v is not None for v in sides), "missing side/layer")
+                if (sides[0]==sides[1] and old["footprint"]==new["footprint"] and
+                    all(old.get(k)==new.get(k) for k in ("layer","side") if k in old and k in new) and
+                    all(abs(finite(old[k])-finite(new[k]))<=0.006000000001 for k in ("x_mm","y_mm")) and
+                    abs((finite(old["rotation"])-finite(new["rotation"])+180)%360-180)<=0.100000000001):
+                    continue
+            issues.append(["component_pose_locked_violation",ref])
+    pads = list(board.get("pads",[]))
+    for ref,part in parts.items():
+        pads.extend(part.get("pads",[]))
+        if "three_point_check" in part:
+            check = part["three_point_check"]
+            pts = check["points"]
+            require(len(pts)==3 and len({p["name"] for p in pts if p["name"]})==3, "three named points required")
+            area = turn(*(xy([p["x_mm"],p["y_mm"]]) for p in pts))
+            expected = check["expected_sign"]
+            require(expected in (-1,1), "invalid expected_sign")
+            if area*expected<=1e-9:
+                issues.append(["three_point_orientation",ref])
+    require(isinstance(board["vias"],list),"vias must be a list")
+    require(not board["vias"] or pads, "missing_pads_for_via_check")
+    for via in board["vias"]:
+        radius = finite(via["diameter_mm"])/2
+        require(radius>0,"invalid via diameter")
+        for pad in pads:
+            dx = finite(via["x_mm"])-finite(pad["x_mm"])
+            dy = finite(via["y_mm"])-finite(pad["y_mm"])
+            shape = pad.get("shape","rect").lower()
+            if shape in ("circle","round"):
+                diameter = finite(pad.get("diameter_mm",pad.get("width_mm")))
+                require(diameter>0,"invalid circular pad")
+                overlap = math.hypot(dx,dy)<=diameter/2+radius
+            else:
+                require(shape in ("rect","rectangle"), "unsupported pad shape")
+                # PCB and schematic are y-UP, positive rotation CCW. Invert the pad
+                # transform to measure distance in its local rectangle.
+                theta = math.radians(finite(pad.get("rotation",0)))
+                u,v = dx*math.cos(theta)+dy*math.sin(theta),dy*math.cos(theta)-dx*math.sin(theta)
+                w,h = finite(pad["width_mm"]),finite(pad["height_mm"])
+                require(w>0 and h>0,"invalid pad size")
+                overlap = math.hypot(max(abs(u)-w/2,0),max(abs(v)-h/2,0))<=radius
+            if overlap:
+                if not via.get("net") or not pad.get("net") or via["net"]!=pad["net"]:
+                    issues.append(["netless_via_in_pad",via,pad.get("number")])
+                elif pad.get("smd") is not False and pad.get("epad") is not True:
+                    issues.append(["via_in_smd_pad",via,pad.get("number")])
+    return {"ok":not issues,"issues":issues,"ranking":angles(a.ratsnest_eval) if a.ratsnest_eval else []}
+
+
+def copper(a):
+    board = read_json(a.board)
+    vias = board.get("vias", [])
+    requests = board.get("requests", [])
+    require(requests or board.get("check_angles") or board.get("cutouts_mm") or board.get("cutouts_mil"),
+            "no copper paths specified")
+    paths = inspect(requests, board["lines"], board.get("fills",[]), vias)
+    angles_found, cutout_issues = [], []
+    joints = defaultdict(list)
+    clearance = finite(board.get("clearance_mm",0)) / 0.0254
+    require(clearance >= 0, "negative clearance")
+    loops = [[tuple(finite(v)*scale for v in xy(p)) for p in loop] for key,scale in
+             (("cutouts_mil",1),("cutouts_mm",1/0.0254)) for loop in board.get(key,[])]
+    def collides(a,b,r):
+        for loop in loops:
+            require(len(set(loop))>=3,"invalid cutout")
+            if interior(a,[loop]) or interior(b,[loop]):
+                return True
+            for c,d in edges(loop):
+                if c==d:
+                    continue
+                if intersects(a,b,c,d) or any(not clear_of_circle(c,d,p,r) for p in (a,b)):
+                    return True
+                if a!=b and any(not clear_of_circle(a,b,p,r) for p in (c,d)):
+                    return True
+        return False
+    for i,line in enumerate(board["lines"]):
+        a,b = xy(line["start"]),xy(line["end"])
+        if loops:
+            width = finite(line["width_mil"])
+            require(width>0,"invalid trace width")
+            if collides(a,b,width/2+clearance):
+                cutout_issues.append(["line",i])
+        if board.get("check_angles") and a!=b and line.get("net"):
+            for center,tip in ((a,b),(b,a)):
+                key = (line["net"],line["layer"],tuple(center))
+                for other in joints[key]:
+                    u,v = (tip[0]-center[0],tip[1]-center[1]),(other[0]-center[0],other[1]-center[1])
+                    angle = math.degrees(math.atan2(abs(u[0]*v[1]-u[1]*v[0]),sum(x*y for x,y in zip(u,v))))
+                    if 0 < angle < 134.5:
+                        angles_found.append([key,angle])
+                joints[key].append(tip)
+    for i,via in enumerate(vias if loops else []):
+        diameter = finite(via["diameter_mm"])
+        require(diameter>0,"invalid via diameter")
+        pos = via_position(via)
+        if collides(pos,pos,diameter/0.0508+clearance):
+            cutout_issues.append(["via",i])
+    return {"ok": all(r["passed"] for r in paths) and not (angles_found or cutout_issues),
+            "paths":paths,"angle_issues":angles_found,"cutout_issues":cutout_issues}
+
+
+def csv_text(path):
+    raw = Path(path).read_bytes()
+    if raw.startswith((b"\xff\xfe",b"\xfe\xff")):
+        return raw.decode("utf16")
+    return raw.decode("utf-16-le" if b"\0" in raw[:120] else "utf-8-sig")
+
+
+def fab(a):
+    spec = read_json(a.spec)
+    parts = spec["components"]
+    require(parts and spec["stackup"],"missing fabrication ground truth")
+    spec["allow_empty_copper"] = a.allow_empty_copper or []
+    spec["allow_empty_copper_reason"] = a.empty_reason or ""
+    require(set(spec["allow_empty_copper"])<=set(spec["stackup"]), "unknown empty copper layer")
+    artwork_parts = []
+    for ref,p in parts.items():
+        if not p.get("bom_exclude") and not p.get("dnp"):
+            for k in ("x_mm","y_mm"):
+                finite(p[k])
+            if p.get("polarized") or p.get("asymmetric"):
+                finite(p["pin1_rotation"])
+            require(p["side"] in ("top","bottom"),"invalid assembly side")
+            counts = p["smd_pads"]
+            require(isinstance(counts,dict) and counts and all(k in ("top","bottom") and type(v) is int and v>=0
+                    for k,v in counts.items()), "smd_pads must give expected counts per side")
+        artwork_parts.append({"ref":ref,"smd_pads":p.get("smd_pads",{})})
+    with ZipFile(a.gerber) as archive:
+        issues,warnings = verify_artwork(archive,spec,artwork_parts)
+    bom,cpl = csv_text(a.bom),csv_text(a.cpl)
+    columns = spec.get("columns",{})
+    if a.out_clean_cpl:
+        target = safe_output(a.out_clean_cpl,".csv")
+        ref = columns.get("ref","Designator")
+        if "位号" in cpl.splitlines()[0]:
+            ref = "位号"
+        cpl = placement_export(cpl,{r for r,p in parts.items() if p.get("bom_exclude")},{"ref":ref})
+    result = verify(parts,bom,cpl,columns)
+    issues.extend(result["issues"])
+    if not issues and a.out_clean_cpl:
+        with target.open("x",encoding="utf-8-sig",newline="") as stream:
+            stream.write(cpl)
+    return {"ok":not issues,"issues":issues,"warnings":warnings,"visual_review":result["visual_review"]}
+
+
+class JsonParser(argparse.ArgumentParser):
+    def error(self, message):
+        print(json.dumps({"ok": False, "error": message}))
+        self.exit(2)
+
+
+def main():
+    parser = JsonParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, handler, required, optional in (
+        ("check-approval",approval,"project stage input-file","input-tag repair-quote enet-file approvals"),
+        ("slice-pdf",slice_pdf,"pdf out-dir vendor mpn package","pages"),
+        ("check-netlist",netlist,"netlist","allow-single-pin-prefix allow-bridged-pair"),
+        ("check-placement",placement,"current","locked-baseline ratsnest-eval"),
+        ("check-copper",copper,"board",""),
+        ("check-fab",fab,"gerber bom cpl spec","out-clean-cpl empty-reason out-report"),
+    ):
+        sub = commands.add_parser(name,allow_abbrev=False)
+        sub.set_defaults(handler=handler)
+        for key in required.split():
+            sub.add_argument("--"+key,required=True, choices=list(STEPS) if key=="stage" else None)
+        for key in optional.split():
+            sub.add_argument("--"+key,choices=sorted(HASH_TAGS) if key=="input-tag" else None)
+        if name=="check-fab":
+            sub.add_argument("--allow-empty-copper",action="append",type=int)
+    args = parser.parse_args()
+    report = None
+    try:
+        if getattr(args,"out_report",None):
+            report = safe_output(args.out_report,".json")
+        result = args.handler(args)
+    except Exception as exc:
+        result = {"ok":False,"error":str(exc)}
+    if report:
+        try:
+            with report.open("x",encoding="utf8") as stream:
+                json.dump(result,stream,indent=2,ensure_ascii=False)
+        except OSError as exc:
+            result = {"ok":False,"error":str(exc)}
+    print(json.dumps(result,ensure_ascii=True,allow_nan=False))
+    return 0 if result["ok"] else 1
+
+
+if __name__=="__main__":
+    sys.exit(main())

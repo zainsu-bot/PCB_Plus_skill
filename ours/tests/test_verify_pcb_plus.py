@@ -1,0 +1,516 @@
+"""Exercise the production CLI on isolated exports, then audit the read-only vendor baseline."""
+import hashlib
+import importlib.util
+from argparse import Namespace
+from unittest.mock import patch
+import shutil
+import math
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from zipfile import ZipFile
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "ours/scripts/verify_pcb_plus.py"
+
+
+module_spec=importlib.util.spec_from_file_location("verify_pcb_plus",SCRIPT)
+verify=importlib.util.module_from_spec(module_spec)
+module_spec.loader.exec_module(verify)
+
+
+class Checks(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def data(self,name,value):
+        path = self.root / name
+        path.write_text(json.dumps(value),encoding="utf8")
+        return path
+
+    def cli(self,name,ok=True,**args):
+        cmd = [sys.executable,"-B",str(SCRIPT),name]
+        for key,value in args.items():
+            cmd.extend(["--"+key.replace("_","-"),str(value)])
+        run = subprocess.run(cmd,capture_output=True,text=True)
+        result = json.loads(run.stdout)
+        self.assertEqual((run.returncode,result["ok"]),(0 if ok else 1,ok),result)
+        return result
+
+    def test_approval(self):
+        lock = self.root/"lock"
+        lock.write_text("api "+"a"*40)
+        source = self.data("snapshot", {"version": 2})
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        project = self.root/"work"/"a.eprj3"
+        project.parent.mkdir()
+        project.write_bytes(b"board")
+        live = hashlib.sha256(project.read_bytes()).hexdigest()
+        args = Namespace(enet_file=None,project=str(project),stage="3",input_file=source,input_tag=None,repair_quote=None)
+        start = dict(stage="3",quote="可以开始：库冻结",project=str(project),
+                     input="project-sha256:"+live+"; enet-sha256:"+digest,
+                     at="2026-11-27T00:00:00Z",official={"api":"a"*40},workflow="7step-v2")
+        def check(rows,ok):
+            res=verify.approval(args,approvals_path=self.data("ledger",{"entries":rows}),lock_path=lock)
+            self.assertEqual(res["ok"],ok,res)
+            self.assertEqual(res["computed_input"],"sha256:"+digest)
+            return res
+        check([dict(start,workflow="old")],False)
+        check([dict(start,official={"api":"b"*40})],False)
+        if os.name=="nt":
+            args.project=str(project).swapcase()
+        check([start],True)
+        args.input_tag="project-sha256"
+        check([start],False)
+        args.input_tag=None
+        repair=dict(start,kind="repair",quote="仅修复 U1 的符号",targets=["U1"],at="2026-11-27T01:00:00Z")
+        check([repair],False)
+        args.repair_quote=repair["quote"]
+        check([repair],False)
+        check([start,dict(repair,targets=[])],False)
+        check([start,dict(repair,at=start["at"])],False)
+        check([start,dict(repair,kind="start")],False)
+        check([dict(start,project=str(project.parent/"b.eprj3")),repair],False)
+        res=check([None,start,dict(start,at="invalid"),repair],True)
+        self.assertEqual(len(res["warnings"]),2)
+        self.assertEqual(res["targets"],["U1"])
+        args.repair_quote=start["quote"]
+        check([start,dict(repair,quote=start["quote"])],False)
+        args.repair_quote=None
+        source.write_bytes(b"changed")
+        digest=hashlib.sha256(source.read_bytes()).hexdigest()
+        check([start],False)
+
+    def test_live_project_cli(self):
+        # Isolated installation exercises real CLI exit codes and fixed skill-relative paths.
+        script=self.root/"skill/ours/scripts/verify_pcb_plus.py"
+        script.parent.mkdir(parents=True)
+        shutil.copyfile(SCRIPT,script)
+        ours=script.parent.parent
+        (ours/"official.lock").write_text("api "+"a"*40)
+        project=self.data("demo.eprj3",{"board":1})
+        enet=self.data("export.enet",{"net":"VCC"})
+        extra=self.data("spec.json",{"spec":1})
+        digest=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+        project_token="project-sha256:"+digest(project)
+        net_token="enet-sha256:"+digest(enet)
+        def check(tokens,source,ok,*options):
+            row=dict(stage="3",project=str(project),workflow="7step-v2",input=tokens,
+                     at="2026-11-27T00:00:00Z",quote="可以开始：库冻结",official={"api":"a"*40})
+            (ours/"approvals.json").write_text(json.dumps({"entries":[row]}))
+            run=subprocess.run([sys.executable,"-B",str(script),"check-approval","--project",str(project),
+                                "--stage","3","--input-file",str(source),*options],capture_output=True,text=True)
+            res=json.loads(run.stdout)
+            self.assertEqual((run.returncode,res["ok"]),(0 if ok else 1,ok),res)
+            return res
+        both=project_token+";"+net_token
+        res=check(both,enet,True)
+        external=self.root/"separate-ledger.json"
+        shutil.copyfile(ours/"approvals.json",external)
+        check(both,enet,True,"--approvals",str(external))
+        self.assertEqual(res["project_sha256"],digest(project))
+        self.assertEqual(res["verified_inputs"]["enet-sha256"]["path"],str(enet.resolve()))
+        check(both+";sha256:"+digest(extra),extra,True,"--enet-file",str(enet),"--input-tag","sha256")
+        check(both+";free text",enet,False)
+        check(both+";"+net_token,enet,False)
+        check(both,extra,False,"--enet-file",str(enet))
+        old=self.root/"old.eprj3"
+        shutil.copyfile(project,old)
+        check(project_token,old,False)
+        project.write_bytes(b"updated")
+        check(both,enet,False)
+        check(project_token,old,False)
+        project.unlink()
+        check(both,enet,False)
+        project.mkdir()
+        check(project_token,project,False)
+        (project/"a").write_bytes(b"A")
+        (project/"b").write_bytes(b"B")
+        parts=[b"a",b"A",b"b",b"B"]
+        directory_hash=hashlib.sha256(b"".join(len(v).to_bytes(8,"big")+v for v in parts)).hexdigest()
+        check("project-sha256:"+directory_hash,project,True)
+        (project/"a").rename(project/"c")
+        check("project-sha256:"+directory_hash,project,False)
+
+    def test_approval_cli_sources(self):
+        src=self.data("snapshot",{})
+        base=[sys.executable,"-B",str(SCRIPT),"check-approval","--project",str(self.root/"a.eprj3"),"--stage","3"]
+        for extra in ([],["--input","self-reported"],
+                      ["--input-file",str(src),"--lock",str(src)]):
+            run=subprocess.run(base+extra,capture_output=True,text=True)
+            self.assertEqual(run.returncode,2)
+            self.assertFalse(json.loads(run.stdout)["ok"])
+        res=self.cli("check-approval",False,project=self.root/"a.eprj3",stage=3,input_file=src)
+        for key,name in (("lock","official.lock"),("approvals","approvals.json")):
+            p=ROOT/"ours"/name
+            self.assertEqual(res[key+"_path"],str(p))
+            self.assertEqual(res[key+"_sha256"],hashlib.sha256(p.read_bytes()).hexdigest())
+        self.assertEqual(res["input_file"],str(src.resolve()))
+
+    def test_netlist(self):
+        nets={"I2C_SDA":["U1.1","L1.1"],"IIC_SDA":["U1.2"],"FB":["U1.3","U2.1"],"VOUT":["L1.2","C1.1"]}
+        result=self.cli("check-netlist",False,netlist=self.data("a.enet",{"parts":{},"nets":nets}))
+        self.assertEqual({i[0] for i in result["issues"]},{"single_pin_net","near_miss_net_typo","private_net_collision","unapproved_bridged_domain"})
+        self.assertEqual(result["bridged_domains"],[["I2C_SDA","VOUT"]])
+
+    def test_native_and_text_netlist(self):
+        parts={r:{"props":{"Designator":r},"pinInfoMap":{"0":{"number":"1","net":"VCC"}}} for r in ["C1","U1"]}
+        self.cli("check-netlist",netlist=self.data("export.enet",{"components":parts}))
+        path=self.root/"pins.txt"
+        path.write_text("VCC: C1.1 U1.1")
+        self.cli("check-netlist",False,netlist=path)
+
+    def test_official_ne555_and_zero_ohm(self):
+        fixture=ROOT/"official/easyeda-schematic-review-skill/tests/fixtures/projects/ne555.enet"
+        self.assertIn(["single_pin_net","OUT"],self.cli("check-netlist",False,netlist=fixture)["issues"])
+        pins={"1":{"number":"1","net":"TP_A"},"2":{"number":"2","net":"TEST_B"}}
+        for value in ("0R","0Ω","0","0.0","0.0R","0欧","0欧姆","0 ohm","0 ohms"):
+            path=self.data("bridge.enet",{"components":{"x":{"props":{"Designator":"R1","Value":value},"pinInfoMap":pins}}})
+            blocked=self.cli("check-netlist",False,netlist=path,allow_single_pin_prefix="TP_,TEST_")
+            self.assertIn(["unapproved_bridged_domain",["TEST_B","TP_A"]],blocked["issues"])
+            res=self.cli("check-netlist",netlist=path,allow_single_pin_prefix="TP_,TEST_",allow_bridged_pair="TEST_B:TP_A")
+            self.assertEqual(res["bridged_domains"],[["TEST_B","TP_A"]])
+            self.assertFalse(self.cli("check-netlist",False,netlist=path)["ok"])
+
+    def test_gnd_vcc_resistance(self):
+        nets = {"GND":["R1.1","U1.1"], "VCC":["R1.2","U1.2"]}
+        cases = [
+            ({"Value":"0R"}, "", "unapproved_bridged_domain"),
+            ({}, "", "missing_resistor_value"),
+            ({"DeviceName":"RES_0603"}, "", "unknown_resistor_value"),
+            ({"DeviceName":"R0603"}, "", "unknown_resistor_value"),
+            ({"Value":"0R0"}, "", "unapproved_bridged_domain"),
+            ({"Value":"4R7"}, "", None),
+            ({"Value":"0R0"}, "GND:VCC", None),
+            ({"Value":"10K","Manufacturer Part":"0R00"}, "", "unapproved_bridged_domain"),
+            ({"DeviceName":"0"}, "", "unknown_resistor_value"),
+        ]
+        for fields,pair,issue in cases:
+            with self.subTest(fields=fields, pair=pair):
+                path = self.data("input.enet", {"parts":{"R1":fields},"nets":nets})
+                result = self.cli("check-netlist",issue is None,netlist=path,allow_bridged_pair=pair)
+                self.assertEqual([i[0] for i in result["issues"]], [issue] if issue else [])
+
+    def test_resistance_units(self):
+        for text,expected in [("0R0",0),("00R0",0),("R00",0),("0K0",0),("R010",0.01),
+                              ("4K7 ±1% 1/8W",4700),("1M5",1500000),(".1 mΩ",0.0001),
+                              ("1 MΩ",1000000),("100k 5% 0.1W",100000),("0R1",0.1)]:
+            with self.subTest(text=text):
+                self.assertAlmostEqual(verify.resistance_ohms(text),expected)
+        for text in ["0603","R0402","RC0603","RES_0603","ABC100K","123","0","0.0"]:
+            self.assertIsNone(verify.resistance_ohms(text))
+        self.assertEqual(verify.resistance_ohms("0.0",allow_bare_zero=True),0.0)
+
+    def test_bridge_values_and_pairs(self):
+        nets={"AGND":["R1.1","U1.1"],"GND":["R1.2","L1.1"],"GNDA":["L1.2","C1.1"]}
+        part={"Value":"={Value}"}
+        data={"parts":{"R1":part},"nets":nets}
+        def check(ok,pairs):
+            return self.cli("check-netlist",ok,netlist=self.data("n",data),allow_bridged_pair=pairs)
+        self.assertIn(["missing_resistor_value","R1"],check(False,"GND:GNDA")["issues"])
+        for field in ("Manufacturer Part","LCSC Part Name"):
+            part.clear()
+            part.update(Value="={Value}",props={field:"0R"})
+            check(False,"AGND:GND")
+            check(True,"GND:AGND,GNDA:GND")
+
+    def test_invalid_vias_and_numbers(self):
+        board={"components":{"U1":{}},"vias":{},"pads":[]}
+        def check():
+            return self.cli("check-placement",False,current=self.data("board",board))
+        self.assertIn("vias",check()["error"])
+        pad=dict(x_mm=0,y_mm=0,width_mm=1,height_mm=1,smd=False,net="A")
+        board.update(vias=[dict(x_mm=0,y_mm=0,net="B")],pads=[pad])
+        self.assertIn("diameter_mm",check()["error"])
+        board["vias"][0]["diameter_mm"]=0
+        self.assertIn("diameter",check()["error"])
+        board["vias"][0]["diameter_mm"]=0.3
+        for net in ("A",""):
+            pad["net"]=net
+            self.assertEqual(check()["issues"][0][0],"netless_via_in_pad")
+        path=self.root/"overflow"
+        path.write_text('{"components":{"U1":{"unused":1e999}},"vias":[]}')
+        self.assertEqual(self.cli("check-placement",False,current=path)["error"],"invalid finite number")
+
+    def test_via_radius_and_rotation(self):
+        via=dict(x_mm=0,y_mm=0,net="VCC",diameter_mm=0.3)
+        board=dict(components={"U1":{}},vias=[via])
+        def check(ok):
+            return self.cli("check-placement",ok,current=self.data("board",board))
+        self.assertEqual(check(False)["error"],"missing_pads_for_via_check")
+        board["pads"]=[]
+        self.assertEqual(check(False)["error"],"missing_pads_for_via_check")
+        pad=dict(width_mm=2,height_mm=0.2,x_mm=0,y_mm=0,net="GND")
+        board["pads"]=[pad]
+        for angle in (30,-30):
+            pad["rotation"]=angle
+            via.update(x_mm=1.1*math.cos(math.radians(angle)),y_mm=1.1*math.sin(math.radians(angle)))
+            self.assertEqual(check(False)["issues"][0][0],"netless_via_in_pad")
+            pad["rotation"]=-angle
+            check(True)
+        pad.update(shape="circle",diameter_mm=1)
+        via.update(x_mm=0.64,y_mm=0)
+        check(False)
+        via["x_mm"]=0.66
+        check(True)
+
+    def test_gerber_modes(self):
+        count=verify.gerber_graphics
+        self.assertEqual(count(b"%LPC*%X1Y1D03*%LPD*%X1Y1D01*M02*"),{"stroke":1})
+        self.assertEqual(count(b"%SRX1Y1*%G36*X0Y0D02*X1Y0D01*X1Y1D01*X0Y0D01*G37*%SR*%M02*"),{"region":1})
+        self.assertEqual(count(b"%SRX1Y1I0J0*%X2Y2D03*%SR*%M02*"),{"flash":1})
+        with self.assertRaisesRegex(ValueError,"unsupported_step_repeat"):
+            count(b"%SRX2Y1I1J0*%X0Y0D03*%SR*%M02*")
+
+    def test_placement(self):
+        comp=dict(x_mm=0,y_mm=0,rotation=0,side="top",footprint="QFN")
+        board={"components":{"U1":comp},"vias":[],"pads":[]}
+        locked=self.data("locked",board)
+        self.cli("check-placement",current=locked,locked_baseline=locked)
+        comp["x_mm"]=0.007
+        pts=[dict(name=n,x_mm=x,y_mm=y) for n,x,y in [("P1",0,0),("P2",1,0),("P3",2,0)]]
+        comp["three_point_check"]={"points":pts,"expected_sign":1}
+        board["pads"]=[dict(x_mm=0,y_mm=0,width_mm=1,height_mm=1,net="GND")]
+        board["vias"]=[dict(x_mm=0,y_mm=0,net="",diameter_mm=0.3)]
+        for y in (0,-1):
+            pts[2]["y_mm"]=y
+            res=self.cli("check-placement",False,current=self.data("readback",board),locked_baseline=locked)
+            self.assertEqual({i[0] for i in res["issues"]},{"component_pose_locked_violation","netless_via_in_pad","three_point_orientation"})
+
+    def test_sm64_orientation(self):
+        same=[[[0,0],[2,0]],[[0,1],[2,1]]]
+        crossed=[[[0,0],[2,1]],[[0,1],[2,0]]]
+        angles=self.data("angles",{"candidates":[dict(angle=180,segments=crossed),dict(angle=0,segments=same)]})
+        board=self.data("board",dict(components={"U1":{}},vias=[],pads=[]))
+        ranks=self.cli("check-placement",current=board,ratsnest_eval=angles)["ranking"]
+        self.assertEqual([(r["angle"],r["crossings"],r["manhattan_mm"]) for r in ranks],[(0,0,4),(180,1,6)])
+
+    def test_same_net_via_exemptions(self):
+        pad = dict(x_mm=0,y_mm=0,width_mm=1,height_mm=1,number="1",net="A")
+        board = dict(components={"U":{}}, pads=[pad],vias=[dict(x_mm=0,y_mm=0,diameter_mm=.3,net="A")])
+        for attrs,ok in (({},False),({"epad":True},True),({"epad":False,"smd":False},True)):
+            pad.update(attrs)
+            report = self.cli("check-placement",ok,current=self.data("board",board))
+            if not ok:
+                self.assertEqual(report["issues"][0][0],"via_in_smd_pad")
+
+    def test_layer_transition(self):
+        req=dict(id="A",net="A",layer=1,end_layer=2,plane_layers={"1":2,"2":1},
+                 plane_net="GND",start_mm=[0,0],end_mm=[2.54,0],max_mm=3)
+        lines=[dict(net="A",layer=k,start=[x,0],end=[x+50,0]) for k,x in ((1,0),(2,50))]
+        fills=[dict(layer=k,net="GND",filled=True,loops=[["R",-5,-5,110,10,0]]) for k in (1,2)]
+        via=dict(x_mm=1.27,y_mm=0,net="A")
+        self.assertAlmostEqual(verify.inspect([req],lines,fills,[via])[0]["length_mm"],2.54)
+        self.assertFalse(verify.inspect([req],lines,fills[:1],[via])[0]["passed"])
+        via["layers"]=[1]
+        self.assertFalse(verify.inspect([req],lines,fills,[via])[0]["passed"])
+
+    def test_readonly_evidence(self):
+        script=ROOT/"ours/scripts/export_board_evidence.js"
+        mock="""const fs=require('node:fs');
+        const AsyncFunction=(async()=>{}).constructor;
+        const object=data=>new Proxy({}, {get:(_,k)=>()=>data[k.replace('getState_','')]});
+        const api=(...objects)=>({getAll:async()=>objects});
+        const c=object({PrimitiveId:'c',Designator:'U1',X:100,Y:0,Layer:1,Rotation:0,Footprint:{name:'pkg'}});
+        const p=object({PrimitiveId:'p',PadNumber:'EP',X:50,Y:0,Layer:1,Rotation:0,Net:'GND',Pad:['RECT',30,30]});
+        const poly=object({Layer:11,Polygon:{getSource:()=>['R',0,0,200,200,0]}});
+        const eda={dmt_Pcb:{getCurrentPcbInfo:()=>({uuid:'pcb'})},pcb_Document:{getCanvasOrigin:()=>({x:3,y:4})},
+          pcb_PrimitiveComponent:{...api(c),getAllPinsByPrimitiveId:()=>[p]},pcb_PrimitivePad:api(p),
+          pcb_PrimitiveVia:api(object({X:50,Y:0,Net:'GND',Diameter:10,ViaType:0})),
+          pcb_PrimitivePolyline:api(poly),pcb_PrimitiveArc:api(),pcb_PrimitiveLine:api(),
+          pcb_PrimitivePour:api(),pcb_PrimitivePoured:api()};
+        new AsyncFunction('eda',fs.readFileSync(process.argv[1],'utf8'))(eda).then(v=>console.log(JSON.stringify(v)));
+        """
+        board=json.loads(subprocess.check_output(["node","-e",mock,str(script)]))
+        self.assertEqual(len(board["pads"]),1)
+        self.assertEqual(board["components"][0]["x_mm"],2.54)
+        self.assertTrue(board["pads"][0]["epad"])
+        self.assertEqual(board["origin"],{"x":3,"y":4})
+        self.cli("check-placement",current=self.data("export",board))
+        self.cli("check-copper",board=self.data("export",board))
+
+    def test_global_geometry(self):
+        board=dict(check_angles=True,cutouts_mil=[[[4,1],[6,1],[6,3],[4,3]]],
+                   lines=[dict(net="A",layer=1,width_mil=2,start=a,end=b)
+                          for a,b in (([0,0],[10,0]),([10,0],[10,10]))],
+                   vias=[dict(x=5,y=4,diameter_mm=.06,net="A")])
+        report=self.cli("check-copper",False,board=self.data("copper",board))
+        self.assertEqual(report["cutout_issues"],[["line",0],["via",0]])
+        self.assertEqual(report["angle_issues"][0][1],90)
+
+    def test_outline_drill(self):
+        with ZipFile(self.root/"outline.zip","w") as archive:
+            spec=dict(stackup=[],components={})
+            expected=[["missing_outline_layer"],["missing_drill_file"]]
+            self.assertEqual(verify.verify_artwork(archive,spec,[]),([],expected))
+            spec["require_outline_and_drill"]=True
+            self.assertEqual(verify.verify_artwork(archive,spec,[]),(expected,[]))
+            archive.writestr("board.gm1","outline")
+            spec["allow_no_drill"]=True
+            self.assertEqual(verify.verify_artwork(archive,spec,[]),([],[]))
+
+    def test_external_ledger_inside_project(self):
+        project=self.root/"board.eprj3"
+        project.mkdir()
+        ledger=project/"ledger.json"
+        ledger.write_text('{"entries":[]}')
+        res=self.cli("check-approval",False,project=project,stage=3,input_file=ledger,approvals=ledger)
+        self.assertIn("inside project",res["error"])
+
+    def test_copper(self):
+        req=dict(id="CLK",net="CLK",layer=1,plane_net="GND",plane_layer=2,
+                 start_mm=[0,0],end_mm=[2.54,0],max_mm=4)
+        pts=[[0,0],[0,20],[100,20],[100,0]]
+        lines=[dict(net="CLK",layer=1,start=x,end=y) for x,y in zip(pts,pts[1:])]
+        fill=dict(layer=2,net="GND",filled=True,loops=[["R",-10,-10,120,40,0]])
+        board=dict(requests=[req],lines=lines,fills=[fill])
+        def check(ok):
+            return self.cli("check-copper",ok,board=self.data("copper",board))["paths"][0]
+        self.assertAlmostEqual(check(True)["length_mm"],3.556)
+        req["max_mm"]=3
+        check(False)
+        req["max_mm"]=4
+        fill["loops"].append(["R",50,10,4,15,0])
+        self.assertFalse(check(False)["reference_continuous"])
+
+    def test_fab(self):
+        spec={"stackup":[1,2],"components":{"J1":{"bom_exclude":True},
+              "U1":dict(x_mm=0,y_mm=0,side="top",asymmetric=True,pin1_rotation=90,
+                        smd_pads={"top":1},mpn="ABC",lcsc="C1")}}
+        artwork={".gko":"X1Y1D01*", ".drl":"M30", ".gtl":"X1Y1D03*",".gbl":"X1Y1D03*",".gtp":"X2Y2D03*"}
+        bom=self.root/"bom.csv"
+        bom.write_text("位号\t制造商料号\t供应商料号\nU1,\tABC\tC1\n",encoding="utf-16-le")
+        cpl=self.root/"cpl.csv"
+        good="位号,层,角度,中心X,中心Y\nU1,顶层,90,0.009,0\n"
+        cpl.write_text(good,encoding="utf8")
+        def check(ok,**extra):
+            archive=self.root/"gerber.zip"
+            with ZipFile(archive,"w") as z:
+                for ext,graphics in artwork.items():
+                    z.writestr("board"+ext,"%FSLAX25Y25*%\n"+graphics+"\nM02*")
+            return self.cli("check-fab",ok,gerber=archive,bom=bom,cpl=cpl,spec=self.data("spec",spec),**extra)
+        report=self.root/"verification.json"
+        check(True,out_report=report)
+        self.assertTrue(json.loads(report.read_bytes())["ok"])
+        artwork[".gtp"]+="X3Y3D03*"
+        self.assertEqual(check(True)["warnings"],[["paste_aperture_excess","top",{"observed":2,"expected":1}]])
+        artwork[".gtp"]="X2Y2D03*"
+        artwork[".gbl"]=""
+        self.assertIn("empty_copper_layer",check(False)["error"])
+        check(False,allow_empty_copper=2)
+        check(True,allow_empty_copper=2,empty_reason="intentional")
+        artwork[".gbl"]="X1Y1D03*"
+        artwork[".gtp"]=""
+        self.assertEqual(check(False)["issues"][0][0],"missing_paste_aperture")
+        artwork[".gtp"]="X2Y2D03*"
+        cpl.write_text(good+"J1,顶层,0,0,0\n",encoding="utf8")
+        self.assertIn(["cpl","J1","assembly_or_dnp"],check(False)["issues"])
+        check(True,out_clean_cpl=self.root/"cpl.clean.csv")
+        self.assertIn("J1",cpl.read_text(encoding="utf8"))
+        cpl.write_text(good.replace("90","270"),encoding="utf8")
+        bad=self.root/"failed.clean.csv"
+        self.assertIn(["cpl","U1","pin1_rotation"],check(False,out_clean_cpl=bad)["issues"])
+        self.assertFalse(bad.exists())
+        project=self.root/"project"
+        project.mkdir()
+        (project/"project.eprj3").touch()
+        check(False,out_report=project/"report.json")
+        self.assertFalse((project/"report.json").exists())
+
+    def test_pdf(self):
+        from pypdf import PdfWriter
+        writer=PdfWriter()
+        writer.add_blank_page(width=100,height=100)
+        pdf=self.root/"input.pdf"
+        writer.write(pdf)
+        out=self.root/"slices"
+        result=self.cli("slice-pdf",pdf=pdf,out_dir=out,vendor="A",mpn="B",package="C",pages="1")
+        self.assertEqual(result["pages"],[1])
+        self.assertEqual({p.name for p in out.iterdir()},{"slices.pdf","slices_manifest.json","layout_rules.json","pin_truth.json"})
+
+
+class Repository(unittest.TestCase):
+    def test_links_and_stage_gates(self):
+        # Do not descend into vendor worktrees to discover project documentation.
+        for base,dirs,names in os.walk(ROOT):
+            dirs[:]=[d for d in dirs if d not in ("official",".git")]
+            for name in names:
+                if name.endswith(".md"):
+                    md=Path(base)/name
+                    for href in re.findall(r"\]\(([^)]+)\)",md.read_text(encoding="utf8")):
+                        if "://" not in href:
+                            self.assertTrue((md.parent/href.split("#")[0]).exists(),(md,href))
+        spec=importlib.util.spec_from_file_location("verify",SCRIPT)
+        mod=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(list(mod.STEPS),list("3456789"))
+        for stage,(name,quote,close) in mod.STEPS.items():
+            for path in [ROOT/"SKILL.md",ROOT/"ours/review.md"]:
+                self.assertIn(f"| {stage} | {name} | {quote} | {close} |",path.read_text(encoding="utf8"))
+            details=ROOT/"ours"/("schematic-and-lib.md" if int(stage)<6 else "layout-steps.md")
+            section=details.read_text(encoding="utf8").split(f"## 第 {stage} 步 · {name}")[1].split("\n## ")[0]
+            for token in [quote,*close.split(" / ")]:
+                self.assertIn(token,section)
+
+    def test_safe_output_rejects_project_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp)
+            work=base/"work"
+            work.mkdir()
+            (work/"SM64.eprj2").touch()
+            def blocked(output):
+                args=["verify","check-fab","--out-report",str(output)]
+                for flag in ("--bom","--cpl","--gerber","--spec"):
+                    args.extend([flag,"unused"])
+                from contextlib import redirect_stdout
+                from io import StringIO
+                capture=StringIO()
+                with patch.object(sys,"argv",args), redirect_stdout(capture):
+                    self.assertEqual(verify.main(),1)
+                self.assertFalse(output.exists())
+                return json.loads(capture.getvalue())["error"]
+            for folder in [work,work/"sub",base/"foo.eprj3"]:
+                self.assertEqual(blocked(folder/"verification.json"),"output inside project directory")
+            with patch.object(os,"scandir",side_effect=PermissionError("denied")):
+                self.assertEqual(blocked(base/"report.json"),"denied")
+
+    def test_ledger_history_and_new_records(self):
+        entries=json.loads((ROOT/"ours/approvals.json").read_bytes())["entries"]
+        archived=json.dumps(entries[:3],ensure_ascii=True,sort_keys=True,separators=(",",":"))
+        self.assertEqual(hashlib.sha256(archived.encode()).hexdigest(),
+                         "acb2d9603518d0a91c29e3c8321940a5b46119fb462071bc0f53e55c1fea8c7e")
+        locks=verify.parse_lock((ROOT/"ours/official.lock").read_bytes())
+        starts,repairs=[],[]
+        for row in entries[3:]:
+            project,at,_=verify.validate_entry(row,locks)
+            records=repairs if row.get("kind")=="repair" else starts
+            records.append((project,row["stage"],at))
+        for project,stage,at in repairs:
+            self.assertTrue(any(p==project and s==stage and t<at for p,s,t in starts))
+
+    def git(self,name,*args):
+        return subprocess.check_output(["git","--no-optional-locks","-C",str(ROOT/"official"/name),*args],
+                                       text=True).rstrip()
+
+    def test_official_heads(self):
+        locks=verify.parse_lock((ROOT/"ours/official.lock").read_bytes())
+        repos={p.name for p in (ROOT/"official").iterdir() if (p/".git").exists()}
+        self.assertEqual(len(locks),10)
+        self.assertEqual(repos,set(locks))
+        for name,commit in locks.items():
+            with self.subTest(repository=name):
+                self.assertEqual(self.git(name,"rev-parse","HEAD"),commit)
+
+    def test_official_clean(self):
+        locks=verify.parse_lock((ROOT/"ours/official.lock").read_bytes())
+        for name in locks:
+            with self.subTest(repository=name):
+                dirty=self.git(name,"status","--porcelain")
+                self.assertFalse(dirty,f"official/{name}:\n{dirty}")
