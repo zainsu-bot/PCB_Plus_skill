@@ -62,7 +62,7 @@ pcb_PrimitiveLine / pcb_PrimitiveArc 仅用于搬已知坐标的参考铜、1～
 开工句：`可以开始：投板资料`。
 
 1. 保存、真实重载与新鲜读回后，原生导出 gerber.zip、bom.csv、cpl.csv 到工程外交付目录。也可由负责人用 PCB Delivery Export；手焊样机可选 Interactive Html Bom。
-2. 真实投板在 spec 开启 require_outline_and_drill，核 .gko/.gm1 与 .drl；确无钻孔才设 allow_no_drill。必跑 check-fab，以同版叠层和焊盘规格核每层实际 D01/D03/G36 图形、各面 GTP/GBP 开口数 ≥ 应贴 SMD 焊盘数、BOM/CPL、DNP/MPN/LCSC、顶底面、中心坐标偏差 ≤0.01 mm（兼容嘉立创内部 0.1 mil = 2.54 µm 量化网格）及极性件 pin1_rotation；spec 坐标原点、单位及底面器件 pin1_rotation 角度约定须与导出的 CPL 表一致。刻意空铜层须传 --allow-empty-copper 层号与 --empty-reason 理由。按需输出 cpl.clean.csv，保留原始表，以 --out-report 显式指定工程外 verification.json。
+2. 用[只读制造导出脚本](scripts/export_fab_assets.js)读取 Gerber、BOM、CPL 与画布原点。BOM/CPL 须显式指定 fileType='csv'，CPL 单位选 mm；省略格式会得到 XLSX。真实投板在 spec 开启 require_outline_and_drill，核 .gko/.gm1 与 .drl；确无钻孔才设 allow_no_drill。必跑 check-fab，以同版叠层和焊盘规格核每层实际 D01/D03/G36 图形、各面 GTP/GBP 开口数 ≥ 应贴 SMD 焊盘数、BOM/CPL、DNP/MPN/LCSC、顶底面、中心坐标偏差 ≤0.01 mm（兼容嘉立创内部 0.1 mil = 2.54 µm 量化网格）及极性件 pin1_rotation；spec 坐标原点、单位及底面器件 pin1_rotation 角度约定须与导出的 CPL 表一致。刻意空铜层须传 --allow-empty-copper 层号与 --empty-reason 理由。按需输出 cpl.clean.csv，保留原始表，以 --out-report 显式指定工程外 verification.json。
 3. 负责人运行嘉立创下单检查（18 项制板、7 项 SMT、同网焊盘间距），顶部「设计 → 检查 DFM」推送本机已安装的嘉立创 DFM 客户端，核真实 3D 贴片极性对位图和板厂 CAM。记录版本、未决项与负责人结论。
 
 按[制造分级](review.md)给出本次证据支持的结论。**请确认制造文件**。

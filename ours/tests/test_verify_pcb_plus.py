@@ -336,6 +336,73 @@ class Checks(unittest.TestCase):
         self.cli("check-placement",current=self.data("export",board))
         self.cli("check-copper",board=self.data("export",board))
 
+    def test_quantized_endpoints_via_and_thermal_spokes(self):
+        req=dict(id="A",net="A",layer=1,end_layer=2,plane_layer=3,plane_net="G",
+                 start_mm=[0,0],end_mm=[2.54,0],max_mm=3)
+        lines=[dict(net="A",layer=layer,start=a,end=b) for layer,a,b in
+               ((1,[.03,.04],[49.97,.04]),(2,[50.03,-.04],[100.03,-.04]))]
+        loops=[["R",-1,-1,110,4,0],[12,0,"L",12,1],[15,0,15,1]]
+        fill=dict(layer=3,net="G",filled=True,loops=loops)
+        via=dict(x=50,y=0,net="A")
+        def passes():
+            return verify.inspect([req],lines,[fill],[via])[0]["passed"]
+        self.assertTrue(passes())
+        req["start_mm"]=[-.2*.0254,0]
+        self.assertFalse(passes())
+        req["start_mm"]=[0,0]
+        loops.append(["R",10,-.5,2,1,0])
+        self.assertFalse(passes())
+
+    def test_branches_and_anchors(self):
+        lines=[dict(net="A",layer=1,start=[0,0],end=p) for p in ([20,0],[0,20],[-20,0])]
+        board=dict(lines=lines,check_angles=True)
+        def check(ok):
+            return self.cli("check-copper",ok,board=self.data("angles",board))
+        check(True)
+        lines[-1]["end"]=[10,10]
+        self.assertEqual(check(False)["angle_issues"][0][0],"acute_branch")
+        lines.pop()
+        check(False)
+        pad=dict(net="A",layer=1,x_mm=.2,y_mm=0,width_mm=.1,height_mm=.5,rotation=90)
+        board["pads"]=[pad]
+        check(True)
+        pad["layer"]=2
+        check(False)
+        board["vias"]=[dict(net="A",layers=[1],x=1,y=0,diameter_mm=.1)]
+        check(True)
+        board["vias"][0]["net"]="B"
+        check(False)
+
+    def test_csv_encodings_and_zip(self):
+        value="位号,型号"
+        for encoding in ("gb18030","utf-8-sig","utf-16"):
+            path=self.root/"bom.csv"
+            path.write_bytes(value.encode(encoding))
+            self.assertEqual(verify.csv_text(path),value)
+        path.write_bytes(b"PK\x03\x04data")
+        with self.assertRaisesRegex(ValueError,"xlsx_export_not_csv"):
+            verify.csv_text(path)
+
+    def test_export_fab_assets(self):
+        mock="""const fs=require('node:fs'),AsyncFunction=(async()=>{}).constructor;
+        const file=a=>new Blob([Uint8Array.from(a)]);
+        const calls=[],zip=[80,75,3,4,...new Array(25000).fill(128)];
+        const api={getGerberFile:(...a)=>(calls.push(a),file(zip)),
+          getBomFile:(...a)=>(calls.push(a),file(process.argv[2]==='bad'?zip:[255,254])),
+          getPickAndPlaceFile:(...a)=>(calls.push(a),file([65,66]))};
+        const eda={dmt_Pcb:{getCurrentPcbInfo:()=>({uuid:'id'})},pcb_ManufactureData:api,
+                   pcb_Document:{getCanvasOrigin:()=>({x:1,y:2})}};
+        new AsyncFunction('eda',fs.readFileSync(process.argv[1],'utf8'))(eda)
+          .then(r=>console.log(JSON.stringify({r,calls}))).catch(e=>console.log(JSON.stringify(e.message)));
+        """
+        args=["node","-e",mock,str(ROOT/"ours/scripts/export_fab_assets.js")]
+        output=json.loads(subprocess.check_output(args))
+        self.assertEqual(output["calls"],[["gerber"],["bom","csv"],["cpl","csv","mm"]])
+        import base64
+        self.assertEqual(base64.b64decode(output["r"]["gerber_base64"]),b"PK\x03\x04"+bytes([128])*25000)
+        self.assertEqual(output["r"]["origin"],{"x":1,"y":2})
+        self.assertEqual(json.loads(subprocess.check_output(args+["bad"])),"xlsx_export_not_csv: pass fileType='csv'")
+
     def test_global_geometry(self):
         board=dict(check_angles=True,cutouts_mil=[[[4,1],[6,1],[6,3],[4,3]]],
                    lines=[dict(net="A",layer=1,width_mil=2,start=a,end=b)
@@ -399,6 +466,17 @@ class Checks(unittest.TestCase):
         report=self.root/"verification.json"
         check(True,out_report=report)
         self.assertTrue(json.loads(report.read_bytes())["ok"])
+        spec["components"]["U1"].pop("lcsc")
+        self.assertIn(["bom","U1","lcsc"],check(False)["issues"])
+        spec["components"]["U1"]["no_lcsc_reason"]=" "
+        self.assertEqual(check(False)["error"],"no_lcsc_reason required")
+        spec["components"]["U1"]["no_lcsc_reason"]="custom engineering library part"
+        self.assertIn(["bom","U1","lcsc"],check(False)["issues"])
+        bom.write_text("位号\t制造商料号\t供应商料号\nU1,\tABC\t\n",encoding="utf-16-le")
+        check(True)
+        spec["components"]["U1"].pop("no_lcsc_reason")
+        spec["components"]["U1"]["lcsc"]="C1"
+        bom.write_text("位号\t制造商料号\t供应商料号\nU1,\tABC\tC1\n",encoding="utf-16-le")
         artwork[".gtp"]+="X3Y3D03*"
         self.assertEqual(check(True)["warnings"],[["paste_aperture_excess","top",{"observed":2,"expected":1}]])
         artwork[".gtp"]="X2Y2D03*"

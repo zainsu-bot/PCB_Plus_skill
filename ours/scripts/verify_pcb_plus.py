@@ -346,7 +346,7 @@ def verify(parts,bom,cpl,columns=None):
     issues=[]
     def decode(contents,kind):
         if isinstance(contents,bytes):
-            contents=contents.decode("utf16" if contents.startswith((b"\xff\xfe",b"\xfe\xff")) else "utf-8-sig")
+            contents=decode_csv(contents)
         text=contents.lstrip("\ufeff")
         rows=csv.DictReader(io.StringIO(text),delimiter="\t" if "\t" in text.split("\n",1)[0] else ",")
         aliases={"ref":["位号"],"side":["层","层别","面别"],"angle":["角度","旋转"],"x":["中心X","中心 X"],"y":["中心Y","中心 Y"],
@@ -380,10 +380,17 @@ def verify(parts,bom,cpl,columns=None):
         if (ref in c)!=(ref in assembled):
             issues.append(["cpl",ref,"assembly_or_dnp"])
         if ref in assembled:
+            no_lcsc=parts[ref].get("no_lcsc_reason")
+            if no_lcsc is not None:
+                require(isinstance(no_lcsc,str) and no_lcsc.strip(),"no_lcsc_reason required")
             for field in ("mpn","lcsc"):
                 expected=parts[ref].get(field)
-                actual=b.get(ref,{}).get(cols[field])
-                if not expected or not actual or expected.strip()!=actual.strip():
+                actual=(b.get(ref,{}).get(cols[field]) or "").strip()
+                if field=="lcsc" and no_lcsc and not (expected or "").strip():
+                    if actual:
+                        issues.append(["bom",ref,field])
+                    continue
+                if not expected or not expected.strip() or expected.strip()!=actual:
                     issues.append(["bom",ref,field])
         if ref not in assembled or ref not in c:
             continue
@@ -491,6 +498,10 @@ def reference_ok(path, fills, req, plane_layer):
             holes=[]
             boxes=[]
             for index,s in enumerate(fill["loops"]):
+                coords = s[:2]+s[3:] if len(s)==5 and s[2]=="L" else s
+                if (index>0 and len(coords)==4 and all(type(v) in (int,float) for v in coords)
+                        and coords[:2]!=coords[2:]):
+                    continue
                 if (index>0 and len(s)==10 and s[2]==s[6]=="ARC" and s[3]==s[7]
                         and abs(s[3])==180 and s[:2]==s[-2:]):
                     center=tuple(scale*(s[i]+s[i+4])/2 for i in (0,1))
@@ -535,8 +546,6 @@ def inspect(requests,lines,fills,vias=()):
         layers = {line["layer"] for line in lines if line["net"] == req["net"]}
         start = (*start, req["layer"])
         end = (*end, req.get("end_layer", req["layer"]))
-        for node in (start, end):
-            points[node[2]].add(node[:2])
         other_layer = bool(layers - {req["layer"]})
         for line in lines:
             if line["net"] == req["net"]:
@@ -544,15 +553,24 @@ def inspect(requests,lines,fills,vias=()):
                 a,b = map(grid,(line["start"],line["end"]))
                 segments[layer].append((a,b))
                 points[layer].update((a,b))
+        # Keep trace geometry fixed. Snap SDK readback anchors to this net's endpoints only.
+        endpoints = {layer: set(nodes) for layer,nodes in points.items()}
+        def anchor(pos,layer):
+            nodes = endpoints.get(layer,())
+            nearest = min(nodes,key=lambda p:(dist(p,pos),p),default=None)
+            if nearest is not None and dist(nearest,pos)<=0.15+1e-10:
+                pos = nearest
+            points[layer].add(pos)
+            return (*pos,layer)
+        start = anchor(start[:2],start[2])
+        end = anchor(end[:2],end[2])
         for via in vias:
             if via["net"] != req["net"]:
                 continue
             pos = grid(via_position(via))
             connected = sorted(layers.intersection(via.get("layers", layers)))
-            for layer in connected:
-                points[layer].add(pos)
-            for lower,upper in zip(connected, connected[1:]):
-                p,q = (*pos,lower),(*pos,upper)
+            nodes = [anchor(pos,layer) for layer in connected]
+            for p,q in zip(nodes,nodes[1:]):
                 graph[p].append(q)
                 graph[q].append(p)
         for layer, pairs in segments.items():
@@ -577,7 +595,7 @@ def inspect(requests,lines,fills,vias=()):
             if p==end:
                 break
             for q in graph[p]:
-                n=length+dist(p[:2],q[:2])
+                n=length+(dist(p[:2],q[:2]) if p[2]==q[2] else 0)
                 if n<costs.get(q,float("inf")):
                     parent[q],costs[q]=p,n
                     heappush(queue,(n,q))
@@ -911,6 +929,25 @@ def angles(path):
     return sorted(ranking,key=lambda r:(r["crossings"],r["manhattan_mm"],r["angle"]))
 
 
+def pad_overlap(pad,x_mm,y_mm,radius):
+    dx = x_mm-finite(pad["x_mm"])
+    dy = y_mm-finite(pad["y_mm"])
+    shape = pad.get("shape","rect").lower()
+    if shape in ("circle","round"):
+        diameter = finite(pad.get("diameter_mm",pad.get("width_mm")))
+        require(diameter>0,"invalid circular pad")
+        return math.hypot(dx,dy)<=diameter/2+radius
+    else:
+        require(shape in ("rect","rectangle"), "unsupported pad shape")
+        # PCB and schematic are y-UP, positive rotation CCW. Invert the pad
+        # transform to measure distance in its local rectangle.
+        theta = math.radians(finite(pad.get("rotation",0)))
+        u,v = dx*math.cos(theta)+dy*math.sin(theta),dy*math.cos(theta)-dx*math.sin(theta)
+        w,h = finite(pad["width_mm"]),finite(pad["height_mm"])
+        require(w>0 and h>0,"invalid pad size")
+        return math.hypot(max(abs(u)-w/2,0),max(abs(v)-h/2,0))<=radius
+
+
 def placement(a):
     board = read_json(a.current)
     parts = components(board)
@@ -946,22 +983,7 @@ def placement(a):
         radius = finite(via["diameter_mm"])/2
         require(radius>0,"invalid via diameter")
         for pad in pads:
-            dx = finite(via["x_mm"])-finite(pad["x_mm"])
-            dy = finite(via["y_mm"])-finite(pad["y_mm"])
-            shape = pad.get("shape","rect").lower()
-            if shape in ("circle","round"):
-                diameter = finite(pad.get("diameter_mm",pad.get("width_mm")))
-                require(diameter>0,"invalid circular pad")
-                overlap = math.hypot(dx,dy)<=diameter/2+radius
-            else:
-                require(shape in ("rect","rectangle"), "unsupported pad shape")
-                # PCB and schematic are y-UP, positive rotation CCW. Invert the pad
-                # transform to measure distance in its local rectangle.
-                theta = math.radians(finite(pad.get("rotation",0)))
-                u,v = dx*math.cos(theta)+dy*math.sin(theta),dy*math.cos(theta)-dx*math.sin(theta)
-                w,h = finite(pad["width_mm"]),finite(pad["height_mm"])
-                require(w>0 and h>0,"invalid pad size")
-                overlap = math.hypot(max(abs(u)-w/2,0),max(abs(v)-h/2,0))<=radius
+            overlap = pad_overlap(pad,finite(via["x_mm"]),finite(via["y_mm"]),radius)
             if overlap:
                 if not via.get("net") or not pad.get("net") or via["net"]!=pad["net"]:
                     issues.append(["netless_via_in_pad",via,pad.get("number")])
@@ -1006,12 +1028,28 @@ def copper(a):
         if board.get("check_angles") and a!=b and line.get("net"):
             for center,tip in ((a,b),(b,a)):
                 key = (line["net"],line["layer"],tuple(center))
-                for other in joints[key]:
-                    u,v = (tip[0]-center[0],tip[1]-center[1]),(other[0]-center[0],other[1]-center[1])
-                    angle = math.degrees(math.atan2(abs(u[0]*v[1]-u[1]*v[0]),sum(x*y for x,y in zip(u,v))))
-                    if 0 < angle < 134.5:
-                        angles_found.append([key,angle])
                 joints[key].append(tip)
+    pads = list(board.get("pads",[]))
+    parts = board.get("components",[])
+    for part in parts.values() if isinstance(parts,dict) else parts:
+        pads.extend(part.get("pads",[]))
+    for key,incident in joints.items():
+        if len(incident)<2:
+            continue
+        net,layer,center = key
+        if any(p.get("net")==net and p.get("layer") in (layer,12)
+               and pad_overlap(p,center[0]*0.0254,center[1]*0.0254,0) for p in pads):
+            continue
+        if any(v.get("net")==net and layer in v.get("layers",[layer])
+               and dist(center,via_position(v))*0.0508<=finite(v["diameter_mm"]) for v in vias):
+            continue
+        branch = len(incident)>2
+        for i,tip in enumerate(incident):
+            for other in incident[:i]:
+                u,v = (tip[0]-center[0],tip[1]-center[1]),(other[0]-center[0],other[1]-center[1])
+                angle = math.degrees(math.atan2(abs(u[0]*v[1]-u[1]*v[0]),sum(x*y for x,y in zip(u,v))))
+                if 0 < angle < (89.5 if branch else 134.5):
+                    angles_found.append(["acute_branch",key,angle] if branch else [key,angle])
     for i,via in enumerate(vias if loops else []):
         diameter = finite(via["diameter_mm"])
         require(diameter>0,"invalid via diameter")
@@ -1023,10 +1061,20 @@ def copper(a):
 
 
 def csv_text(path):
-    raw = Path(path).read_bytes()
+    return decode_csv(Path(path).read_bytes())
+
+
+def decode_csv(raw):
+    if raw.startswith(b"PK\x03\x04"):
+        raise ValueError("xlsx_export_not_csv: pass fileType='csv'")
     if raw.startswith((b"\xff\xfe",b"\xfe\xff")):
         return raw.decode("utf16")
-    return raw.decode("utf-16-le" if b"\0" in raw[:120] else "utf-8-sig")
+    if b"\0" in raw[:120]:
+        return raw.decode("utf-16-le")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("gb18030")
 
 
 def fab(a):
