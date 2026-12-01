@@ -613,6 +613,14 @@ class Repository(unittest.TestCase):
         return subprocess.check_output(["git","--no-optional-locks","-C",str(ROOT/"official"/name),*args],
                                        text=True).rstrip()
 
+    def test_sync_official_check(self):
+        run = subprocess.run([sys.executable, str(ROOT/"ours/scripts/sync_official.py"), "--check"],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        report = json.loads(run.stdout)
+        self.assertIs(report["ok"], True)
+        self.assertEqual(len(report["repositories"]), 10)
+
     def test_official_heads(self):
         locks=verify.parse_lock((ROOT/"ours/official.lock").read_bytes())
         repos={p.name for p in (ROOT/"official").iterdir() if (p/".git").exists()}
