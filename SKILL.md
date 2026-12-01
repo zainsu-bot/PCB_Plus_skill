@@ -42,7 +42,7 @@ description: >-
 1. 核对活动工程绝对路径、文档与输入版本。缺项一次问清。
 2. 核对[批准台账](ours/approvals.json)的 workflow、stage、project、input、quote、at、official。
 3. 用[版本锁](ours/official.lock)核实实际调用仓库的 commit。仅使用锁定副本。
-4. check-approval 默认读取技能台账；可用 --approvals 指定被核工程目录外的项目台账，同样核对 7step-v2 与技能锁文件，实算 --project 活工程哈希，逐项核对台账全部摘要。--input-file 必填且须对应所声明的摘要；仅 project-sha256 或指定该标签时必须传工程本体。--input-tag 限定输入角色，--enet-file 可另传网表。旧五阶段记录归档。
+4. check-approval 默认读取技能台账；可用 --approvals 指定被核工程目录外的项目台账，同样核对 7step-v2 与技能锁文件，实算 --project 活工程哈希，逐项核对台账全部摘要。--input-file 必填且须对应所声明的摘要；仅 project-sha256 或指定该标签时必须传工程本体。--input-tag 限定输入角色，--enet-file 可另传网表。技能台账初始为空，缺少 workflow 的旧记录不放行。
 5. GUI Bridge 与无头 CLI 只选一种；关闭同工程的另一写入会话。
 6. 备份、脚本、检查结果放工程外；保存后真实重载，读回核对。
 

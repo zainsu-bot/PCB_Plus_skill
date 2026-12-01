@@ -29,7 +29,7 @@ return await (async () => {
   }
   for (const c of await eda.pcb_PrimitiveComponent.getAll()) {
     const ref = c.getState_Designator(), layer = c.getState_Layer();
-    components.push({...position(c),ref,layer,side:layer===1?"top":layer===2?"bottom":"unknown",
+    components.push({...position(c),x_mil:number(c.getState_X()),y_mil:number(c.getState_Y()),ref,layer,side:layer===1?"top":layer===2?"bottom":"unknown",
       rotation:number(c.getState_Rotation()),footprint:c.getState_Footprint()?.name});
     for (const p of await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(c.getState_PrimitiveId())) addPad(p,ref);
   }

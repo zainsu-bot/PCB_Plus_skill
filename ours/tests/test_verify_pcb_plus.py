@@ -62,6 +62,7 @@ class Checks(unittest.TestCase):
             self.assertEqual(res["ok"],ok,res)
             self.assertEqual(res["computed_input"],"sha256:"+digest)
             return res
+        check([{k:v for k,v in start.items() if k!="workflow"}],False)
         check([dict(start,workflow="old")],False)
         check([dict(start,official={"api":"b"*40})],False)
         if os.name=="nt":
@@ -284,7 +285,7 @@ class Checks(unittest.TestCase):
             res=self.cli("check-placement",False,current=self.data("readback",board),locked_baseline=locked)
             self.assertEqual({i[0] for i in res["issues"]},{"component_pose_locked_violation","netless_via_in_pad","three_point_orientation"})
 
-    def test_sm64_orientation(self):
+    def test_connector_orientation(self):
         same=[[[0,0],[2,0]],[[0,1],[2,1]]]
         crossed=[[[0,0],[2,1]],[[0,1],[2,0]]]
         angles=self.data("angles",{"candidates":[dict(angle=180,segments=crossed),dict(angle=0,segments=same)]})
@@ -331,6 +332,7 @@ class Checks(unittest.TestCase):
         board=json.loads(subprocess.check_output(["node","-e",mock,str(script)]))
         self.assertEqual(len(board["pads"]),1)
         self.assertEqual(board["components"][0]["x_mm"],2.54)
+        self.assertEqual([board["components"][0][k] for k in ("x_mil","y_mil")],[100,0])
         self.assertTrue(board["pads"][0]["epad"])
         self.assertEqual(board["origin"],{"x":3,"y":4})
         self.cli("check-placement",current=self.data("export",board))
@@ -542,7 +544,7 @@ class Repository(unittest.TestCase):
             base=Path(tmp)
             work=base/"work"
             work.mkdir()
-            (work/"SM64.eprj2").touch()
+            (work/"board.eprj2").touch()
             def blocked(output):
                 args=["verify","check-fab","--out-report",str(output)]
                 for flag in ("--bom","--cpl","--gerber","--spec"):
@@ -559,19 +561,20 @@ class Repository(unittest.TestCase):
             with patch.object(os,"scandir",side_effect=PermissionError("denied")):
                 self.assertEqual(blocked(base/"report.json"),"denied")
 
-    def test_ledger_history_and_new_records(self):
-        entries=json.loads((ROOT/"ours/approvals.json").read_bytes())["entries"]
-        archived=json.dumps(entries[:3],ensure_ascii=True,sort_keys=True,separators=(",",":"))
-        self.assertEqual(hashlib.sha256(archived.encode()).hexdigest(),
-                         "acb2d9603518d0a91c29e3c8321940a5b46119fb462071bc0f53e55c1fea8c7e")
-        locks=verify.parse_lock((ROOT/"ours/official.lock").read_bytes())
-        starts,repairs=[],[]
-        for row in entries[3:]:
-            project,at,_=verify.validate_entry(row,locks)
-            records=repairs if row.get("kind")=="repair" else starts
-            records.append((project,row["stage"],at))
-        for project,stage,at in repairs:
-            self.assertTrue(any(p==project and s==stage and t<at for p,s,t in starts))
+    def test_empty_ledger_template(self):
+        self.assertEqual(json.loads((ROOT/"ours/approvals.json").read_bytes()), {"entries":[]})
+
+    def test_no_sample_board_leakage(self):
+        # Assemble identifiers at runtime to scan this source and its bytecode too.
+        fragments = [(b"sm",b"64"), (b"sm",b"_car"), (b"smart",b"media"),
+                     (b"k9s",b"1208"), (b"k9f",b"1208")]
+        pattern = re.compile(b"|".join(a+b for a,b in fragments),re.I)
+        for base,dirs,files in os.walk(ROOT):
+            if Path(base)==ROOT:
+                dirs[:]=[d for d in dirs if d not in (".git","official")]
+            for name in files:
+                path=Path(base)/name
+                self.assertIsNone(pattern.search(path.read_bytes()),str(path))
 
     def git(self,name,*args):
         return subprocess.check_output(["git","--no-optional-locks","-C",str(ROOT/"official"/name),*args],
