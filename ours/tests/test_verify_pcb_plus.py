@@ -433,6 +433,39 @@ class Checks(unittest.TestCase):
         res=self.cli("check-approval",False,project=project,stage=3,input_file=ledger,approvals=ledger)
         self.assertIn("inside project",res["error"])
 
+    def test_split_reference_waiver(self):
+        req=dict(id="A",net="A",layer=1,plane_net="G",plane_layer=2,
+                 start_mm=[0,0],end_mm=[2.54,0],max_mm=3)
+        line=dict(net="A",layer=1,start=[0,0],end=[100,0])
+        fill=dict(net="G",layer=2,filled=True,loops=[["R",-5,-5,110,10,0],["R",40,-2,10,4,0]])
+        board=dict(requests=[req],lines=[line],fills=[fill])
+        def check(ok):
+            return self.cli("check-copper",ok,board=self.data("split",board))
+        self.assertEqual(check(False)["warnings"],[])
+        for invalid in (1,0,"true",None):
+            req["allow_split_reference"]=invalid
+            self.assertIn("allow_split_reference",check(False)["error"])
+        req["allow_split_reference"]=True
+        self.assertEqual(check(False)["error"],"split_reason required")
+        req["split_reason"]="  "
+        self.assertEqual(check(False)["error"],"split_reason required")
+        req["split_reason"]="  reviewed return path  "
+        waived=check(True)
+        self.assertIs(waived["paths"][0]["reference_continuous"],False)
+        self.assertIs(waived["paths"][0]["split_reference_waived"],True)
+        self.assertAlmostEqual(waived["paths"][0]["length_mm"],2.54)
+        self.assertEqual(waived["warnings"],[["split_reference_waived","A","reviewed return path"]])
+        req["max_mm"]=2
+        self.assertEqual(check(False)["warnings"],waived["warnings"])
+        req["max_mm"]=3
+        fill["loops"].pop()
+        self.assertEqual(check(True)["warnings"],[])
+        line["end"]=[40,0]
+        board["lines"].append(dict(line,start=[50,0],end=[100,0]))
+        broken=check(False)
+        self.assertEqual(broken["paths"][0]["reason"],"open_trace_path")
+        self.assertEqual(broken["warnings"],[])
+
     def test_copper(self):
         req=dict(id="CLK",net="CLK",layer=1,plane_net="GND",plane_layer=2,
                  start_mm=[0,0],end_mm=[2.54,0],max_mm=4)

@@ -536,6 +536,11 @@ def via_position(via):
 def inspect(requests,lines,fills,vias=()):
     results=[]
     for req in requests:
+        waive = req.get("allow_split_reference", False)
+        if waive is not False:
+            require(waive is True, "allow_split_reference must be boolean")
+            require(isinstance(req.get("split_reason"), str) and req["split_reason"].strip(),
+                    "split_reason required")
         result={"id":req["id"],"passed":False}
         graph=defaultdict(list)
         def grid(point):
@@ -620,7 +625,9 @@ def inspect(requests,lines,fills,vias=()):
                     if plane is None or plane == p[2] or not reference_ok([p[:2],q[:2]], fills, req, plane):
                         continuous = False
                         break
-            result.update(reference_continuous=continuous,passed=continuous and length<=req["max_mm"])
+            if waive and not continuous:
+                result.update(split_reference_waived=True, split_reason=req["split_reason"].strip())
+            result.update(reference_continuous=continuous, passed=(continuous or waive) and length<=req["max_mm"])
         results.append(result)
     return results
 
@@ -1057,7 +1064,9 @@ def copper(a):
         if collides(pos,pos,diameter/0.0508+clearance):
             cutout_issues.append(["via",i])
     return {"ok": all(r["passed"] for r in paths) and not (angles_found or cutout_issues),
-            "paths":paths,"angle_issues":angles_found,"cutout_issues":cutout_issues}
+            "paths":paths,"angle_issues":angles_found,"cutout_issues":cutout_issues,
+            "warnings":[["split_reference_waived",r["id"],r["split_reason"]]
+                        for r in paths if r.get("split_reference_waived")]}
 
 
 def csv_text(path):
