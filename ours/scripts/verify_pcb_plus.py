@@ -64,7 +64,7 @@ STEPS = {
 
 SKILL_ROOT = Path(__file__).resolve().parents[2]
 REPAIR_STAGES = {"3","4","6","7","8"}
-HASH_TAGS = {"sha256","enet-sha256","project-sha256"}
+HASH_TAGS = {"sha256","enet-sha256","project-sha256","routing-plan-sha256"}
 
 
 def parse_lock(raw):
@@ -78,28 +78,33 @@ def parse_lock(raw):
     return locks
 
 
-START_QUOTE = re.compile(
-    r"^(?:\d+[.)、]\s*)?(?:\(Recommended\)\s*|（推荐）\s*|\[推荐\]\s*)?"
-    r"(?:(?P<confirm>确认[^，,；;。！？!?（）()]{1,60})[，,]\s*)?"
-    r"(?P<standard>可以开始：[^，,；;。！？!?（）()]+?)"
-    r"(?:（(?P<note_cn>[^（）]{1,60})）|\((?P<note_en>[^()]{1,60})\))?$"
-)
-REFUSAL = r"不|未|暂|拒|禁|勿|否|退|缓|取消|停止|待定|延后"
-INVALID_START_DETAIL = re.compile(REFUSAL + r"|可以开始|转入第|请确认|改图|改原理图|改库|改封装|挪件|移动器件|改板框|改层数|删铜")
+UI_PREFIX = re.compile(r"^(?:[1-9]\d*[.)、]\s*)?(?:\(Recommended\)\s*|（推荐）\s*|\[推荐\]\s*)?")
+STAGE_START_QUOTES = {
+    "3": {"可以开始：库冻结", "确认接棒输入与工艺偏好，可以开始：库冻结"},
+    "4": {"可以开始：原理图绘制", "确认库冻结清单，可以开始：原理图绘制"},
+    "5": {"可以开始：原理图审查", "确认第 4 步自检通过，可以开始：原理图审查"},
+    "6": {"可以开始：板框机械", "确认层叠与制板工艺方案，可以开始：板框机械"},
+    "7": {"可以开始：摆件", "确认板框机械与层叠基线，可以开始：摆件"},
+    "8": {"确认布线规划单，可以开始：布线", "确认四段式布线规划单，可以开始：布线"},
+    "9": {"可以开始：投板资料", "确认当前 PCB，可以开始：投板资料"},
+}
+REFUSAL = r"不|未|暂|拒|禁|勿|否|退|缓|取消|停止|待定|延后|收到|稍后|待议|再议|再看|考虑|观望"
 
 
 def validate_entry(entry, locks):
     require(entry["workflow"]=="7step-v2", "invalid workflow")
     stage = entry["stage"]
-    standard = STEPS[stage][1]
+    require(stage in STEPS,"invalid stage")
     project = Path(entry["project"])
     require(project.is_absolute(), "invalid project path")
     hashes = {}
     for token in filter(None,(s.strip() for s in entry["input"].split(";"))):
-        match = re.fullmatch(r"(project-sha256|enet-sha256|sha256):([0-9a-f]{64})",token)
-        require(match and match[1] not in hashes,"invalid or duplicate input digest")
+        match = re.fullmatch(r"([a-z0-9-]+):([0-9a-f]{64})",token)
+        require(match and match[1] in HASH_TAGS and match[1] not in hashes,"invalid or duplicate input digest")
         hashes[match[1]] = match[2]
     require(hashes, "missing input digests")
+    if stage=="8":
+        require({"project-sha256","enet-sha256","routing-plan-sha256"} <= hashes.keys(),"missing stage 8 baseline digests")
     repos = entry["official"]
     require(isinstance(repos, dict) and repos and all(k in locks and locks[k]==v for k,v in repos.items()),
             "invalid official commits")
@@ -111,13 +116,7 @@ def validate_entry(entry, locks):
              and len(quote.splitlines()) == 1
              and all(unicodedata.category(ch) not in {"Cc","Cf","Zl","Zp"} for ch in quote))
     if kind=="start":
-        match = START_QUOTE.fullmatch(quote) if clean else None
-        require(match and match["standard"] == standard and sum(v[1] in quote for v in STEPS.values()) == 1,
-                "invalid start quote")
-        for field in ("confirm","note_cn","note_en"):
-            require(not INVALID_START_DETAIL.search(match[field] or ""), "invalid start quote")
-        if stage == "8":
-            require("布线规划" in (match["confirm"] or ""), "invalid start quote")
+        require(clean and UI_PREFIX.sub("",quote,count=1) in STAGE_START_QUOTES[stage], "invalid start quote")
     else:
         require(kind=="repair" and stage in REPAIR_STAGES and clean and not re.search(REFUSAL,quote)
                 and not any(v[1] in quote for v in STEPS.values()), "invalid repair quote or stage")
@@ -152,7 +151,7 @@ def project_hash(project):
     return digest.hexdigest()
 
 
-def verify_inputs(hashes, project, source, tag, enet, evidence):
+def verify_inputs(hashes, project, source, tag, enet, evidence, plan=None):
     # Each declared role has one source. A generic digest can bind the live
     # project when it is itself the primary input.
     if "sha256" in hashes and "enet-sha256" in hashes and enet is None:
@@ -161,10 +160,18 @@ def verify_inputs(hashes, project, source, tag, enet, evidence):
     for key in hashes:
         if key=="project-sha256":
             paths[key]=project
+        elif key=="routing-plan-sha256":
+            paths[key]=plan or source
         elif key=="enet-sha256" and enet is not None:
             paths[key]=enet
         else:
             paths[key]=source
+    if plan and paths.get("routing-plan-sha256")!=plan:
+        return {}
+    if "routing-plan-sha256" in paths:
+        plan_path = paths["routing-plan-sha256"]
+        if plan_path==project or any(p==plan_path for k,p in paths.items() if k!="routing-plan-sha256"):
+            return {}
     if tag and (tag not in paths or paths[tag]!=source):
         return {}
     if tag and any(path==source and key!=tag and key!="project-sha256" for key,path in paths.items()):
@@ -177,6 +184,36 @@ def verify_inputs(hashes, project, source, tag, enet, evidence):
     if any(checked[key]["sha256"]!=expected for key,expected in hashes.items()):
         return {}
     return checked
+
+
+def validate_routing_plan(plan, board, project_hash, enet_hash, placement_hash):
+    require(isinstance(plan,dict) and isinstance(board,dict),"invalid routing evidence")
+    fanout = plan.get("fanout_and_vias")
+    require(isinstance(fanout,(dict,list)) and fanout,"missing fanout_and_vias")
+    corridors = plan.get("corridors_and_return")
+    require(isinstance(corridors,dict),"missing corridors_and_return")
+    corridor = corridors.get("gnd_return_corridor")
+    require((isinstance(corridor,str) and corridor.strip()) or (isinstance(corridor,dict) and corridor),
+            "missing gnd_return_corridor")
+    split = plan.get("routing_split")
+    require(isinstance(split,dict),"missing routing_split")
+    for key in ("locked_nets","auto_routing_whitelist","ignore_nets"):
+        nets = split.get(key)
+        require(isinstance(nets,list) and all(isinstance(n,str) and n.strip() for n in nets),"invalid "+key)
+    require(split["locked_nets"] or split["auto_routing_whitelist"],"missing planned nets")
+    baseline = plan.get("baseline")
+    require(isinstance(baseline,dict) and baseline.get("project_sha256",project_hash)==project_hash
+            and baseline.get("enet_sha256")==enet_hash and baseline.get("placement_sha256")==placement_hash,
+            "routing plan baseline mismatch")
+    constraints = plan.get("constraints")
+    require(isinstance(constraints,dict) and "allowed_sides" in constraints,"missing routing constraints")
+    stack = layer_ids(constraints.get("expected_stackup"),"expected_stackup")
+    layers = layer_ids(constraints.get("allowed_copper_layers"),"allowed_copper_layers")
+    require(set(layers)<=set(stack),"allowed copper outside stackup")
+    for key in ("min_width_mil","min_via_diameter_mm","min_via_hole_mm"):
+        require(finite(constraints.get(key))>0,"invalid "+key)
+    require(not stackup_issues(board,constraints),"placement stackup mismatch")
+    require(not side_issues(components(board),constraints),"placement side mismatch")
 
 
 def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SKILL_ROOT/"ours/official.lock"):
@@ -201,10 +238,23 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
         result["project_sha256"] = evidence[project]
         source = Path(a.input_file).resolve(strict=True)
         enet = Path(a.enet_file).resolve(strict=True) if a.enet_file else None
-        for path in (source,enet):
+        plan = Path(a.routing_plan).resolve(strict=True) if getattr(a,"routing_plan",None) else None
+        placement = None
+        snapshots = {}
+        if a.stage=="8":
+            plan = plan or source
+            require(enet and getattr(a,"placement_baseline",None),"missing routing baseline files")
+            placement = Path(a.placement_baseline).resolve(strict=True)
+            require(len({project,enet,plan,placement})==4,"ambiguous routing baseline files")
+        for path in (source,enet,plan,placement):
             if path is not None and path not in evidence:
                 require(path.is_file(),"input must be a regular file")
-                evidence[path]=sha256(path.read_bytes()).hexdigest()
+                contents = path.read_bytes()
+                evidence[path]=sha256(contents).hexdigest()
+                if placement and path in (plan,placement):
+                    snapshots[path]=json.loads(contents)
+        if placement:
+            validate_routing_plan(snapshots[plan],snapshots[placement],evidence[project],evidence[enet],evidence[placement])
         result["computed_input"] = "sha256:"+evidence[source]
         starts, candidates = [], []
         entries = json.loads(raw)["entries"]
@@ -223,7 +273,9 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
             kind = entry.get("kind","start")
             if kind=="start":
                 starts.append(at)
-            checked = verify_inputs(hashes,project,source,a.input_tag,enet,evidence)
+            checked = verify_inputs(hashes,project,source,a.input_tag,enet,evidence,plan)
+            if checked and placement:
+                checked["placement-baseline"]={"path":str(placement),"sha256":evidence[placement]}
             if checked and ((a.repair_quote is None and kind=="start") or
                                     (kind=="repair" and entry["quote"]==a.repair_quote)):
                 candidates.append((at,i,entry,checked))
@@ -1004,17 +1056,24 @@ def stackup_issues(board, constraints):
     return issues
 
 
+def side_issues(parts,constraints):
+    issues = []
+    if "allowed_sides" in constraints:
+        sides = constraints["allowed_sides"]
+        require(isinstance(sides,list) and sides and all(s in ("top","bottom") for s in sides),"invalid allowed_sides")
+        for ref,part in parts.items():
+            require(isinstance(part,dict),"invalid component")
+            if part.get("bom_exclude") is not True and part.get("dnp") is not True and part.get("side") not in sides:
+                issues.append(["disallowed_component_side",ref,part.get("side")])
+    return issues
+
+
 def placement(a):
     board = read_json(a.current)
     parts = components(board)
     constraints = board.get("constraints",{})
     issues = stackup_issues(board,constraints)
-    if "allowed_sides" in constraints:
-        sides = constraints["allowed_sides"]
-        require(isinstance(sides,list) and sides and all(s in ("top","bottom") for s in sides),"invalid allowed_sides")
-        for ref,part in parts.items():
-            if part.get("bom_exclude") is not True and part.get("dnp") is not True and part.get("side") not in sides:
-                issues.append(["disallowed_component_side",ref,part.get("side")])
+    issues.extend(side_issues(parts,constraints))
     if a.locked_baseline:
         locked = components(read_json(a.locked_baseline))
         for ref in sorted(locked.keys() | parts.keys()):
@@ -1216,7 +1275,7 @@ def main():
     parser = JsonParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, handler, required, optional in (
-        ("check-approval",approval,"project stage input-file","input-tag repair-quote enet-file approvals"),
+        ("check-approval",approval,"project stage input-file","input-tag repair-quote enet-file approvals routing-plan placement-baseline"),
         ("slice-pdf",slice_pdf,"pdf out-dir vendor mpn package","pages"),
         ("check-netlist",netlist,"netlist","allow-single-pin-prefix allow-bridged-pair"),
         ("check-placement",placement,"current","locked-baseline ratsnest-eval"),

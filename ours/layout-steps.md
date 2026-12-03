@@ -38,11 +38,15 @@
 3. 手布与自动布线。列出先手布并 primitiveLock 的敏感短线、电源主干和 GND 孔，以及 pcb_Document.startAutoRouting 的 RoutingNets 白名单与 ignoreNets。
 4. 基线绑定。记录签核网表、锁定位姿、已确认层叠、线宽与孔径下限。把 expected_stackup、allowed_sides、allowed_copper_layers、min_width_mil、min_via_diameter_mm 和 min_via_hole_mm 写入取证输入 constraints；按路径设置 allowed_layers，完工后运行 check-placement 与 check-copper。
 
+规划 JSON 必填 fanout_and_vias、corridors_and_return.gnd_return_corridor、routing_split（locked_nets、auto_routing_whitelist、ignore_nets）、baseline（enet_sha256、placement_sha256，可附 project_sha256）及 constraints（expected_stackup、allowed_sides、allowed_copper_layers、min_width_mil、min_via_diameter_mm、min_via_hole_mm）。
+
 负责人看过方案后用选择框点选“确认布线规划单，可以开始：布线”。若提前收到“可以开始：布线”，仍须先补交并明确确认规划，之后才可写第一颗孔、第一条线或下发自动布线。
 
 ## 第 8 步 · 规则驱动布线 + 铺铜 + DRC
 
-第 8 步 start 台账须逐字记录同时含“确认…布线规划…”前缀和唯一开工句的选项，例如“确认布线规划单，可以开始：布线”。仅写“可以开始：布线”、尾部追加其他步骤指令或含暂缓、否定词，check-approval 均阻断。
+开工选项正文只能使用本步固定肯定模板。例如第 6 步“确认层叠与制板工艺方案，可以开始：板框机械”，第 8 步“确认布线规划单，可以开始：布线”或“确认四段式布线规划单，可以开始：布线”。仅可添加选项序号与推荐标记；推荐理由放在选项说明中。“确认收到”“稍后决定”、自由改写及第 8 步裸开工句均会被拒绝。
+
+第 8 步开工及返修台账的 input 同时记录 project-sha256、enet-sha256、routing-plan-sha256。运行 check-approval --stage 8 时传 --routing-plan（或将规划单作为 --input-file）、--enet-file 和 --placement-baseline。工具实算文件摘要，对照规划单绑定的网表、锁定位姿、层叠、贴装面及线宽和孔径约束。规划单、网表或位姿任一换版，须重新授权。
 
 开工句：`可以开始：布线`。
 
