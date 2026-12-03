@@ -11,6 +11,22 @@ return await (async () => {
     if (number(n) <= 0) throw Error("Invalid SDK dimension");
     return n;
   }
+  const evidence = {};
+  if (typeof eda.pcb_Layer?.getStackup === "function") {
+    const raw = await eda.pcb_Layer.getStackup();
+    if (!Array.isArray(raw?.layers) || typeof raw.unit !== "string" || !raw.unit.trim())
+      throw Error("Invalid SDK stackup");
+    const layers = [...raw.layers];
+    for (const l of layers) {
+      if (!Number.isInteger(l.zIndex) || !l.kind) throw Error("Invalid stackup layer");
+    }
+    layers.sort((a,b)=>a.zIndex-b.zIndex);
+    const ids = layers.filter(l=>l.kind==="copper").map(l=>l.layerId);
+    if (!ids.length || !ids.every(id=>Number.isInteger(id) && id>0) || new Set(ids).size!==ids.length
+        || new Set(layers.map(l=>l.zIndex)).size!==layers.length) throw Error("Invalid stackup order or copper IDs");
+    evidence.stackup = {total_thickness:positive(raw.totalThickness),unit:raw.unit,layers};
+    evidence.copper_layers = ids;
+  }
   const mm = n => number(n) * 0.0254;
   const position = p => ({x_mm:mm(p.getState_X()), y_mm:mm(p.getState_Y())});
   const components = [], pads = [], seenPads = new Set();
@@ -36,14 +52,21 @@ return await (async () => {
   for (const p of await eda.pcb_PrimitivePad.getAll()) addPad(p,null);
   const vias = (await eda.pcb_PrimitiveVia.getAll()).map(v => {
     if (v.getState_ViaType()===1) throw Error("Blind via layer span requires stackup evidence");
-    return {...position(v),net:v.getState_Net(),diameter_mm:mm(positive(v.getState_Diameter()))};
+    const diameter = positive(v.getState_Diameter());
+    const via = {...position(v),net:v.getState_Net(),diameter_mm:mm(diameter)};
+    if (typeof v.getState_HoleDiameter === "function") {
+      const hole = positive(v.getState_HoleDiameter());
+      if (hole>=diameter) throw Error("Invalid via hole diameter");
+      via.hole_diameter_mm = mm(hole);
+    }
+    return via;
   });
   const lines = [], pieces = [];
   for (const l of await eda.pcb_PrimitiveLine.getAll()) {
     const layer = l.getState_Layer(), start=[number(l.getState_StartX()),number(l.getState_StartY())],
       end=[number(l.getState_EndX()),number(l.getState_EndY())];
     if (layer===11) pieces.push([start,end]);
-    else if ([1,2].includes(layer) || (layer>=15 && layer<=44))
+    else if (evidence.copper_layers?.includes(layer) || [1,2].includes(layer) || (layer>=15 && layer<=44))
       lines.push({layer,start,end,net:l.getState_Net(),width_mil:positive(l.getState_LineWidth())});
   }
   if ((await eda.pcb_PrimitiveArc.getAll()).some(a=>a.getState_Layer()===11 || a.getState_Net()))
@@ -95,5 +118,5 @@ return await (async () => {
       filled:f.fill,unit_mil:10,loops:f.path.getSourceStrictComplex()});
   }
   if ((await eda.dmt_Pcb.getCurrentPcbInfo())?.uuid!==pcb.uuid) throw Error("Active PCB changed");
-  return {pcb_uuid:pcb.uuid,origin,components,pads,vias,lines,outline,cutouts,cutouts_mil:cutouts,pours,fills,check_angles:true};
+  return {...evidence,pcb_uuid:pcb.uuid,origin,components,pads,vias,lines,outline,cutouts,cutouts_mil:cutouts,pours,fills,check_angles:true};
 })();

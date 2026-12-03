@@ -96,11 +96,14 @@ def validate_entry(entry, locks):
     require(at.utcoffset() is not None, "timestamp needs timezone")
     kind = entry.get("kind","start")
     quote = entry["quote"]
+    single_line = isinstance(quote,str) and quote.strip() and "\n" not in quote and "\r" not in quote
     if kind=="start":
-        require(quote==standard, "invalid start quote")
+        require(single_line and standard in quote and sum(v[1] in quote for v in STEPS.values())==1
+                and not re.search(r"暂不|不要|不可|禁止|拒绝|取消|不开始|不能开始|未确认|先不|退回",quote),
+                "invalid start quote")
     else:
-        require(kind=="repair" and stage in REPAIR_STAGES and isinstance(quote,str) and quote.strip()
-                and quote not in {v[1] for v in STEPS.values()}, "invalid repair quote or stage")
+        require(kind=="repair" and stage in REPAIR_STAGES and single_line
+                and not any(v[1] in quote for v in STEPS.values()), "invalid repair quote or stage")
         targets = entry["targets"]
         require(isinstance(targets,list) and targets and all(isinstance(t,str) and t.strip() for t in targets),
                 "missing repair targets")
@@ -628,6 +631,11 @@ def inspect(requests,lines,fills,vias=()):
             if waive and not continuous:
                 result.update(split_reference_waived=True, split_reason=req["split_reason"].strip())
             result.update(reference_continuous=continuous, passed=(continuous or waive) and length<=req["max_mm"])
+            if "allowed_layers" in req:
+                used = {p[2] for p,q in zip(path,path[1:]) if p[2]==q[2]}
+                forbidden = sorted(used.difference(req["allowed_layers"]))
+                if forbidden:
+                    result.update(passed=False,disallowed_layers=forbidden)
         results.append(result)
     return results
 
@@ -955,10 +963,41 @@ def pad_overlap(pad,x_mm,y_mm,radius):
         return math.hypot(max(abs(u)-w/2,0),max(abs(v)-h/2,0))<=radius
 
 
+def layer_ids(value, name):
+    require(isinstance(value,list) and value and all(type(v) is int and v>0 for v in value)
+            and len(set(value))==len(value), "invalid "+name)
+    return value
+
+
+def stackup_issues(board, constraints):
+    require(isinstance(constraints,dict),"invalid constraints")
+    if not {"expected_copper_layers","expected_stackup"}.intersection(constraints):
+        return []
+    actual = layer_ids(board.get("copper_layers"),"copper_layers")
+    issues = []
+    if "expected_copper_layers" in constraints:
+        count = constraints["expected_copper_layers"]
+        require(type(count) is int and count>0,"invalid expected_copper_layers")
+        if len(actual)!=count:
+            issues.append(["stackup_mismatch",count,len(actual)])
+    if "expected_stackup" in constraints:
+        expected = layer_ids(constraints["expected_stackup"],"expected_stackup")
+        if actual!=expected:
+            issues.append(["stackup_mismatch",expected,actual])
+    return issues
+
+
 def placement(a):
     board = read_json(a.current)
     parts = components(board)
-    issues = []
+    constraints = board.get("constraints",{})
+    issues = stackup_issues(board,constraints)
+    if "allowed_sides" in constraints:
+        sides = constraints["allowed_sides"]
+        require(isinstance(sides,list) and sides and all(s in ("top","bottom") for s in sides),"invalid allowed_sides")
+        for ref,part in parts.items():
+            if part.get("bom_exclude") is not True and part.get("dnp") is not True and part.get("side") not in sides:
+                issues.append(["disallowed_component_side",ref,part.get("side")])
     if a.locked_baseline:
         locked = components(read_json(a.locked_baseline))
         for ref in sorted(locked.keys() | parts.keys()):
@@ -1003,7 +1042,19 @@ def copper(a):
     board = read_json(a.board)
     vias = board.get("vias", [])
     requests = board.get("requests", [])
-    require(requests or board.get("check_angles") or board.get("cutouts_mm") or board.get("cutouts_mil"),
+    constraints = board.get("constraints",{})
+    constraint_issues = stackup_issues(board,constraints)
+    allowed = constraints.get("allowed_copper_layers")
+    if "allowed_copper_layers" in constraints:
+        layer_ids(allowed,"allowed_copper_layers")
+    net_limits = defaultdict(list)
+    for req in requests:
+        if "allowed_layers" in req:
+            net_limits[req["net"]].append(layer_ids(req["allowed_layers"],"allowed_layers"))
+    for key in ("min_width_mil","min_via_diameter_mm","min_via_hole_mm"):
+        if key in constraints:
+            require(finite(constraints[key])>0,"invalid "+key)
+    require(requests or constraints or board.get("check_angles") or board.get("cutouts_mm") or board.get("cutouts_mil"),
             "no copper paths specified")
     paths = inspect(requests, board["lines"], board.get("fills",[]), vias)
     angles_found, cutout_issues = [], []
@@ -1026,6 +1077,11 @@ def copper(a):
                     return True
         return False
     for i,line in enumerate(board["lines"]):
+        layer = line["layer"]
+        if (allowed is not None and layer not in allowed) or any(layer not in limit for limit in net_limits.get(line["net"],())):
+            constraint_issues.append(["disallowed_copper_layer",i,layer])
+        if "min_width_mil" in constraints and finite(line["width_mil"])<constraints["min_width_mil"]:
+            constraint_issues.append(["trace_width_below_min",i,line["width_mil"]])
         a,b = xy(line["start"]),xy(line["end"])
         if loops:
             width = finite(line["width_mil"])
@@ -1057,13 +1113,23 @@ def copper(a):
                 angle = math.degrees(math.atan2(abs(u[0]*v[1]-u[1]*v[0]),sum(x*y for x,y in zip(u,v))))
                 if 0 < angle < (89.5 if branch else 134.5):
                     angles_found.append(["acute_branch",key,angle] if branch else [key,angle])
-    for i,via in enumerate(vias if loops else []):
+    for i,via in enumerate(vias):
+        if "min_via_diameter_mm" in constraints and finite(via["diameter_mm"])<constraints["min_via_diameter_mm"]:
+            constraint_issues.append(["via_diameter_below_min",i,via["diameter_mm"]])
+        if "min_via_hole_mm" in constraints:
+            hole = finite(via.get("hole_diameter_mm"))
+            require(0<hole<finite(via["diameter_mm"]),"invalid via hole diameter")
+            if hole<constraints["min_via_hole_mm"]:
+                constraint_issues.append(["via_hole_below_min",i,hole])
+        if not loops:
+            continue
         diameter = finite(via["diameter_mm"])
         require(diameter>0,"invalid via diameter")
         pos = via_position(via)
         if collides(pos,pos,diameter/0.0508+clearance):
             cutout_issues.append(["via",i])
-    return {"ok": all(r["passed"] for r in paths) and not (angles_found or cutout_issues),
+    return {"ok": all(r["passed"] for r in paths) and not (angles_found or cutout_issues or constraint_issues),
+            "constraint_issues":constraint_issues,
             "paths":paths,"angle_issues":angles_found,"cutout_issues":cutout_issues,
             "warnings":[["split_reference_waived",r["id"],r["split_reason"]]
                         for r in paths if r.get("split_reference_waived")]}

@@ -68,11 +68,17 @@ class Checks(unittest.TestCase):
         if os.name=="nt":
             args.project=str(project).swapcase()
         check([start],True)
+        check([dict(start,quote="(Recommended) 确认方案，"+start["quote"])],True)
+        for text in ("暂不"+start["quote"], start["quote"]+"，可以开始：布线", start["quote"]+"\n",start["quote"]+"\r附言"):
+            check([dict(start,quote=text)],False)
         args.input_tag="project-sha256"
         check([start],False)
         args.input_tag=None
         repair=dict(start,kind="repair",quote="仅修复 U1 的符号",targets=["U1"],at="2026-11-27T01:00:00Z")
         check([repair],False)
+        for text in ("请修复 U1，可以开始：布线","请修复\nU1"):
+            args.repair_quote=text
+            check([start,dict(repair,quote=text)],False)
         args.repair_quote=repair["quote"]
         check([repair],False)
         check([start,dict(repair,targets=[])],False)
@@ -322,14 +328,20 @@ class Checks(unittest.TestCase):
         const c=object({PrimitiveId:'c',Designator:'U1',X:100,Y:0,Layer:1,Rotation:0,Footprint:{name:'pkg'}});
         const p=object({PrimitiveId:'p',PadNumber:'EP',X:50,Y:0,Layer:1,Rotation:0,Net:'GND',Pad:['RECT',30,30]});
         const poly=object({Layer:11,Polygon:{getSource:()=>['R',0,0,200,200,0]}});
-        const eda={dmt_Pcb:{getCurrentPcbInfo:()=>({uuid:'pcb'})},pcb_Document:{getCanvasOrigin:()=>({x:3,y:4})},
+        const eda={pcb_Layer:{getStackup:()=>({totalThickness:1.6,unit:'mm',layers:[
+          {kind:'copper',layerId:2,zIndex:3},{kind:'dielectric',zIndex:1},{kind:'copper',layerId:1,zIndex:0}]})},
+          dmt_Pcb:{getCurrentPcbInfo:()=>({uuid:'pcb'})},pcb_Document:{getCanvasOrigin:()=>({x:3,y:4})},
           pcb_PrimitiveComponent:{...api(c),getAllPinsByPrimitiveId:()=>[p]},pcb_PrimitivePad:api(p),
-          pcb_PrimitiveVia:api(object({X:50,Y:0,Net:'GND',Diameter:10,ViaType:0})),
+          pcb_PrimitiveVia:api(object({X:50,Y:0,Net:'GND',Diameter:10,HoleDiameter:4,ViaType:0})),
           pcb_PrimitivePolyline:api(poly),pcb_PrimitiveArc:api(),pcb_PrimitiveLine:api(),
           pcb_PrimitivePour:api(),pcb_PrimitivePoured:api()};
         new AsyncFunction('eda',fs.readFileSync(process.argv[1],'utf8'))(eda).then(v=>console.log(JSON.stringify(v)));
         """
         board=json.loads(subprocess.check_output(["node","-e",mock,str(script)]))
+        self.assertEqual(board["copper_layers"],[1,2])
+        self.assertEqual([l["zIndex"] for l in board["stackup"]["layers"]],[0,1,3])
+        self.assertEqual(board["stackup"]["total_thickness"],1.6)
+        self.assertAlmostEqual(board["vias"][0]["hole_diameter_mm"],4*.0254)
         self.assertEqual(len(board["pads"]),1)
         self.assertEqual(board["components"][0]["x_mm"],2.54)
         self.assertEqual([board["components"][0][k] for k in ("x_mil","y_mil")],[100,0])
@@ -432,6 +444,46 @@ class Checks(unittest.TestCase):
         ledger.write_text('{"entries":[]}')
         res=self.cli("check-approval",False,project=project,stage=3,input_file=ledger,approvals=ledger)
         self.assertIn("inside project",res["error"])
+
+    def test_placement_constraints(self):
+        constraints=dict(expected_stackup=[1,2],expected_copper_layers=2,allowed_sides=["top"])
+        board=dict(components={"U":{"side":"top"},"D":{"dnp":True}},vias=[],constraints=constraints)
+        def check(ok):
+            return self.cli("check-placement",ok,current=self.data("board",board))
+        self.assertIn("copper_layers",check(False)["error"])
+        board["copper_layers"]=[1,2]
+        check(True)
+        board["copper_layers"].reverse()
+        del board["components"]["U"]["side"]
+        self.assertEqual({row[0] for row in check(False)["issues"]},{"stackup_mismatch","disallowed_component_side"})
+
+    def test_copper_constraints(self):
+        constraints=dict(expected_stackup=[1,2],expected_copper_layers=2,allowed_copper_layers=[1],
+                         min_width_mil=5,min_via_diameter_mm=.4,min_via_hole_mm=.2)
+        line=dict(net="A",layer=1,start=[0,0],end=[100,0],width_mil=5)
+        via=dict(net="A",x=50,y=0,diameter_mm=.4,hole_diameter_mm=.2)
+        board=dict(constraints=constraints,lines=[line],vias=[via],copper_layers=[1,2])
+        def check(ok):
+            return self.cli("check-copper",ok,board=self.data("board",board))
+        check(True)
+        board.update(copper_layers=[2,1])
+        line.update(layer=2,width_mil=4)
+        via.update(diameter_mm=.3,hole_diameter_mm=.1)
+        self.assertEqual({i[0] for i in check(False)["constraint_issues"]},
+                         {"stackup_mismatch","disallowed_copper_layer","trace_width_below_min",
+                          "via_diameter_below_min","via_hole_below_min"})
+        for hole in (None,0,.3):
+            via["hole_diameter_mm"]=hole
+            self.assertIn("error",check(False))
+        del via["hole_diameter_mm"]
+        self.assertIn("error",check(False))
+        board.update(constraints={},vias=[],requests=[dict(id="A",net="A",layer=2,plane_net="G",plane_layer=1,
+                     start_mm=[0,0],end_mm=[2.54,0],max_mm=4,allowed_layers=[1])],
+                     fills=[dict(net="G",layer=1,filled=True,loops=[["R",-10,-10,120,20,0]])])
+        result=check(False)
+        self.assertEqual(result["paths"][0]["disallowed_layers"],[2])
+        self.assertFalse(result["paths"][0]["passed"])
+        self.assertEqual(result["constraint_issues"][0][0],"disallowed_copper_layer")
 
     def test_split_reference_waiver(self):
         req=dict(id="A",net="A",layer=1,plane_net="G",plane_layer=2,
