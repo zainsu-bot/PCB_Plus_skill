@@ -142,9 +142,9 @@ class Checks(unittest.TestCase):
                  quote="1. (Recommended) 确认四段式布线规划单，可以开始：布线")
         def sign():
             row["input"]=base+";routing-plan-sha256:"+digest(file)
-        def check(ok,**changes):
+        def check(ok,entries=None,**changes):
             args=dict(project=project,stage="8",input_file=file,enet_file=enet,placement_baseline=placement,
-                      approvals=self.data("ledger.json",{"entries":[row]}))
+                      approvals=self.data("ledger.json",{"entries":[row] if entries is None else entries}))
             args.update(changes)
             return self.cli("check-approval",ok,**{k:v for k,v in args.items() if v is not None})
         sign()
@@ -171,6 +171,31 @@ class Checks(unittest.TestCase):
         self.data("plan.json",plan)
         sign()
         self.assertIn("side",check(False)["error"])
+
+
+        constraints["allowed_sides"]=["top"]
+        # Sign a valid A before changing the external plan to B.
+        self.data("plan.json",plan)
+        sign()
+        start_a = dict(row)
+        initial_project = digest(project)
+        plan["baseline"]["project_sha256"] = initial_project
+        plan["fanout_and_vias"] = ["south"]
+        self.data("plan.json",plan)
+        sign()
+        start_b = dict(row)
+        repair = dict(row,kind="repair",at="2026-01-02T00:00:00Z",quote="修复 CLK 走线",targets=["CLK"])
+        check(False,entries=[start_a,repair],repair_quote=repair["quote"])
+        check(True,entries=[start_b])
+        project.write_bytes(b"board after routing")
+        repair["input"] = repair["input"].replace("project-sha256:"+initial_project,
+                                                  "project-sha256:"+digest(project))
+        wrong_start = dict(start_b,input=repair["input"])
+        check(False,entries=[wrong_start])
+        check(False,entries=[wrong_start,repair],repair_quote=repair["quote"])
+        result = check(True,entries=[start_a,start_b,repair],repair_quote=repair["quote"])
+        self.assertEqual(result["kind"],"repair")
+        self.assertEqual(result["targets"],["CLK"])
 
     def test_live_project_cli(self):
         # Isolated installation exercises real CLI exit codes and fixed skill-relative paths.

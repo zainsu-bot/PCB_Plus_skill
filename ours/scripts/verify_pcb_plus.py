@@ -186,7 +186,7 @@ def verify_inputs(hashes, project, source, tag, enet, evidence, plan=None):
     return checked
 
 
-def validate_routing_plan(plan, board, project_hash, enet_hash, placement_hash):
+def validate_routing_plan(plan, board, enet_hash, placement_hash):
     require(isinstance(plan,dict) and isinstance(board,dict),"invalid routing evidence")
     fanout = plan.get("fanout_and_vias")
     require(isinstance(fanout,(dict,list)) and fanout,"missing fanout_and_vias")
@@ -202,7 +202,7 @@ def validate_routing_plan(plan, board, project_hash, enet_hash, placement_hash):
         require(isinstance(nets,list) and all(isinstance(n,str) and n.strip() for n in nets),"invalid "+key)
     require(split["locked_nets"] or split["auto_routing_whitelist"],"missing planned nets")
     baseline = plan.get("baseline")
-    require(isinstance(baseline,dict) and baseline.get("project_sha256",project_hash)==project_hash
+    require(isinstance(baseline,dict)
             and baseline.get("enet_sha256")==enet_hash and baseline.get("placement_sha256")==placement_hash,
             "routing plan baseline mismatch")
     constraints = plan.get("constraints")
@@ -254,7 +254,7 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
                 if placement and path in (plan,placement):
                     snapshots[path]=json.loads(contents)
         if placement:
-            validate_routing_plan(snapshots[plan],snapshots[placement],evidence[project],evidence[enet],evidence[placement])
+            validate_routing_plan(snapshots[plan],snapshots[placement],evidence[enet],evidence[placement])
         result["computed_input"] = "sha256:"+evidence[source]
         starts, candidates = [], []
         entries = json.loads(raw)["entries"]
@@ -272,15 +272,22 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
                 continue
             kind = entry.get("kind","start")
             if kind=="start":
-                starts.append(at)
+                if placement and snapshots[plan]["baseline"].get("project_sha256",hashes["project-sha256"]) != hashes["project-sha256"]:
+                    continue
+                starts.append((at,hashes))
             checked = verify_inputs(hashes,project,source,a.input_tag,enet,evidence,plan)
             if checked and placement:
                 checked["placement-baseline"]={"path":str(placement),"sha256":evidence[placement]}
             if checked and ((a.repair_quote is None and kind=="start") or
                                     (kind=="repair" and entry["quote"]==a.repair_quote)):
-                candidates.append((at,i,entry,checked))
-        for at,_,entry,checked in sorted(candidates,reverse=True):
-            if a.repair_quote is None or any(start<at for start in starts):
+                candidates.append((at,i,entry,hashes,checked))
+        external_roles = ["routing-plan-sha256","enet-sha256"]
+        if source != project:
+            external_roles.append("sha256")
+        for at,_,entry,hashes,checked in sorted(candidates,reverse=True):
+            if a.repair_quote is None or any(
+                    start_at < at and all(start_hashes.get(k)==hashes.get(k) for k in external_roles)
+                    for start_at,start_hashes in starts):
                 return dict(result,ok=True,verified_inputs=checked,stage=a.stage,at=entry["at"],kind=entry.get("kind","start"),
                             targets=entry.get("targets",[]))
         result["error"] = "no_matching_v2_approval"
