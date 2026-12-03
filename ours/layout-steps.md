@@ -38,9 +38,11 @@
 3. 手布与自动布线。列出先手布并 primitiveLock 的敏感短线、电源主干和 GND 孔，以及 pcb_Document.startAutoRouting 的 RoutingNets 白名单与 ignoreNets。
 4. 基线绑定。记录签核网表、锁定位姿、已确认层叠、线宽与孔径下限。把 expected_stackup、allowed_sides、allowed_copper_layers、min_width_mil、min_via_diameter_mm 和 min_via_hole_mm 写入取证输入 constraints；按路径设置 allowed_layers，完工后运行 check-placement 与 check-copper。
 
-负责人看过方案后用选择框确认。若提前收到“可以开始：布线”，仍须先补交并明确确认规划，之后才可写第一颗孔、第一条线或下发自动布线。
+负责人看过方案后用选择框点选“确认布线规划单，可以开始：布线”。若提前收到“可以开始：布线”，仍须先补交并明确确认规划，之后才可写第一颗孔、第一条线或下发自动布线。
 
 ## 第 8 步 · 规则驱动布线 + 铺铜 + DRC
+
+第 8 步 start 台账须逐字记录同时含“确认…布线规划…”前缀和唯一开工句的选项，例如“确认布线规划单，可以开始：布线”。仅写“可以开始：布线”、尾部追加其他步骤指令或含暂缓、否定词，check-approval 均阻断。
 
 开工句：`可以开始：布线`。
 

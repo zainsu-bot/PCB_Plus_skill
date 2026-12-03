@@ -71,12 +71,32 @@ class Checks(unittest.TestCase):
         check([dict(start,quote="(Recommended) 确认方案，"+start["quote"])],True)
         for text in ("暂不"+start["quote"], start["quote"]+"，可以开始：布线", start["quote"]+"\n",start["quote"]+"\r附言"):
             check([dict(start,quote=text)],False)
+        for stage,quote,ok in (
+            ("6","可以开始：板框机械",True),
+            ("6","(Recommended) 确认 4 层叠构与板框方案，可以开始：板框机械",True),
+            ("8","确认布线规划单，可以开始：布线",True),
+            ("8","1. (Recommended) 确认四段式布线规划单，可以开始：布线",True),
+            ("8","暂缓，可以开始：布线",False),
+            ("8","不是现在，可以开始：布线",False),
+            ("8","不 要，可以开始：布线",False),
+            ("8","确认\u200b布线规划单，可以开始：布线",False),
+            ("8","确认布线规划单，可以开始：布线\u2028附加内容",False),
+            ("8","确认布线规划单，可以开始：布线，并授权改原理图和写铜",False),
+            ("8","可以开始：布线",False),
+            ("8","可以开始：布线（确认布线规划单）",False),
+            ("8","确认布线规划单，可以开始：布线（改库）",False),
+            ("8","确认暂缓布线规划，可以开始：布线",False),
+        ):
+            with self.subTest(stage=stage,quote=quote):
+                args.stage=stage
+                check([dict(start,stage=stage,quote=quote)],ok)
+        args.stage="3"
         args.input_tag="project-sha256"
         check([start],False)
         args.input_tag=None
         repair=dict(start,kind="repair",quote="仅修复 U1 的符号",targets=["U1"],at="2026-11-27T01:00:00Z")
         check([repair],False)
-        for text in ("请修复 U1，可以开始：布线","请修复\nU1"):
+        for text in ("暂缓修复 U1","不要修复 U1","修复\u200bU1","修复\u2029U1"," 修复 U1","请修复 U1，可以开始：布线","请修复\nU1"):
             args.repair_quote=text
             check([start,dict(repair,quote=text)],False)
         args.repair_quote=repair["quote"]

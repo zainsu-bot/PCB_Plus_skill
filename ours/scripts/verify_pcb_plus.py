@@ -10,6 +10,7 @@ from math import dist, isfinite, radians, tan
 from heapq import heappop, heappush
 import re
 import sys
+import unicodedata
 from collections import Counter, defaultdict
 from datetime import datetime
 from hashlib import sha256
@@ -77,6 +78,16 @@ def parse_lock(raw):
     return locks
 
 
+START_QUOTE = re.compile(
+    r"^(?:\d+[.)、]\s*)?(?:\(Recommended\)\s*|（推荐）\s*|\[推荐\]\s*)?"
+    r"(?:(?P<confirm>确认[^，,；;。！？!?（）()]{1,60})[，,]\s*)?"
+    r"(?P<standard>可以开始：[^，,；;。！？!?（）()]+?)"
+    r"(?:（(?P<note_cn>[^（）]{1,60})）|\((?P<note_en>[^()]{1,60})\))?$"
+)
+REFUSAL = r"不|未|暂|拒|禁|勿|否|退|缓|取消|停止|待定|延后"
+INVALID_START_DETAIL = re.compile(REFUSAL + r"|可以开始|转入第|请确认|改图|改原理图|改库|改封装|挪件|移动器件|改板框|改层数|删铜")
+
+
 def validate_entry(entry, locks):
     require(entry["workflow"]=="7step-v2", "invalid workflow")
     stage = entry["stage"]
@@ -96,13 +107,19 @@ def validate_entry(entry, locks):
     require(at.utcoffset() is not None, "timestamp needs timezone")
     kind = entry.get("kind","start")
     quote = entry["quote"]
-    single_line = isinstance(quote,str) and quote.strip() and "\n" not in quote and "\r" not in quote
+    clean = (isinstance(quote,str) and quote and quote == quote.strip()
+             and len(quote.splitlines()) == 1
+             and all(unicodedata.category(ch) not in {"Cc","Cf","Zl","Zp"} for ch in quote))
     if kind=="start":
-        require(single_line and standard in quote and sum(v[1] in quote for v in STEPS.values())==1
-                and not re.search(r"暂不|不要|不可|禁止|拒绝|取消|不开始|不能开始|未确认|先不|退回",quote),
+        match = START_QUOTE.fullmatch(quote) if clean else None
+        require(match and match["standard"] == standard and sum(v[1] in quote for v in STEPS.values()) == 1,
                 "invalid start quote")
+        for field in ("confirm","note_cn","note_en"):
+            require(not INVALID_START_DETAIL.search(match[field] or ""), "invalid start quote")
+        if stage == "8":
+            require("布线规划" in (match["confirm"] or ""), "invalid start quote")
     else:
-        require(kind=="repair" and stage in REPAIR_STAGES and single_line
+        require(kind=="repair" and stage in REPAIR_STAGES and clean and not re.search(REFUSAL,quote)
                 and not any(v[1] in quote for v in STEPS.values()), "invalid repair quote or stage")
         targets = entry["targets"]
         require(isinstance(targets,list) and targets and all(isinstance(t,str) and t.strip() for t in targets),
