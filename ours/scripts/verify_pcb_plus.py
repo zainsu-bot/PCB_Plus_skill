@@ -166,6 +166,8 @@ def verify_inputs(hashes, project, source, tag, enet, evidence, plan=None):
             paths[key]=enet
         else:
             paths[key]=source
+    if "project-sha256" in paths and paths.get("sha256") == project:
+        return {}
     if plan and paths.get("routing-plan-sha256")!=plan:
         return {}
     if "routing-plan-sha256" in paths:
@@ -184,6 +186,18 @@ def verify_inputs(hashes, project, source, tag, enet, evidence, plan=None):
     if any(checked[key]["sha256"]!=expected for key,expected in hashes.items()):
         return {}
     return checked
+
+
+def same_external_inputs(start, repair, checked, project):
+    for role in ("routing-plan-sha256", "enet-sha256"):
+        if start.get(role) != repair.get(role):
+            return False
+    paired = {"project-sha256", "sha256"}
+    ext_start = start["sha256"] if paired <= start.keys() else None
+    ext_repair = repair["sha256"] if paired <= repair.keys() else None
+    if ext_start != ext_repair:
+        return False
+    return ext_repair is None or Path(checked["sha256"]["path"]) != project
 
 
 def validate_routing_plan(plan, board, enet_hash, placement_hash):
@@ -281,12 +295,9 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
             if checked and ((a.repair_quote is None and kind=="start") or
                                     (kind=="repair" and entry["quote"]==a.repair_quote)):
                 candidates.append((at,i,entry,hashes,checked))
-        external_roles = ["routing-plan-sha256","enet-sha256"]
-        if source != project:
-            external_roles.append("sha256")
         for at,_,entry,hashes,checked in sorted(candidates,reverse=True):
             if a.repair_quote is None or any(
-                    start_at < at and all(start_hashes.get(k)==hashes.get(k) for k in external_roles)
+                    start_at < at and same_external_inputs(start_hashes,hashes,checked,project)
                     for start_at,start_hashes in starts):
                 return dict(result,ok=True,verified_inputs=checked,stage=a.stage,at=entry["at"],kind=entry.get("kind","start"),
                             targets=entry.get("targets",[]))

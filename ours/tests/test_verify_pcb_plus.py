@@ -124,6 +124,35 @@ class Checks(unittest.TestCase):
         digest=hashlib.sha256(source.read_bytes()).hexdigest()
         check([start],False)
 
+    def test_repair_external_spec_binding(self):
+        project = self.data("board.eprj2", {"revision":0})
+        extra = self.data("spec.json", {"width":5})
+        def digest(path):
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        def inputs():
+            return "project-sha256:"+digest(project)+";sha256:"+digest(extra)
+        start = dict(stage="6",workflow="7step-v2",at="2026-01-01T00:00:00Z",
+                     project=str(project),quote="可以开始：板框机械",input=inputs(),
+                     official=verify.parse_lock((ROOT/"ours/official.lock").read_bytes()))
+        def check(rows,ok,source,**options):
+            return self.cli("check-approval",ok,stage="6",project=project,input_file=source,
+                            approvals=self.data("ledger.json",{"entries":rows}),**options)
+        check([start],True,extra,input_tag="sha256")
+        both_project = "project-sha256:"+digest(project)+";sha256:"+digest(project)
+        check([dict(start,input=both_project)],False,project,input_tag="sha256")
+        self.data("board.eprj2", {"revision":1})
+        repair = dict(start,kind="repair",at="2026-01-02T00:00:00Z",targets=["outline"],
+                      quote="调整板框圆角",input=inputs())
+        options = dict(repair_quote=repair["quote"])
+        result = check([start,repair],True,extra,input_tag="sha256",**options)
+        self.assertEqual(result["kind"],"repair")
+        dropped = dict(repair,input="project-sha256:"+digest(project))
+        check([start,dropped],False,project,**options)
+        swapped = dict(repair,input="sha256:"+digest(project))
+        check([start,swapped],False,project,**options)
+        self.data("spec.json", {"width":6})
+        check([start,dict(repair,input=inputs())],False,extra,input_tag="sha256",**options)
+
     def test_stage8_plan_binding(self):
         project=self.data("board.eprj2",{})
         enet=self.data("board.enet",{"net":"CLK"})
