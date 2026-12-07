@@ -36,11 +36,11 @@
 - 第 8 步批准后客户端可常规重灌已有铺铜；涉及删除或覆盖人工铜须先列影响并获确认。无头 eda.js route、eda.js pour 均须负责人点名，默认会保存（未给 --no-save）；即使不保存也不取得改画布授权。route/pour 只在第 8 步获点名后用。run --save 须负责人点名且匹配当前可写步骤。GUI、CLI invoke、插件、eprj3 脚本、eda.js 同一套门禁。
 - eprj3 仅 build.js --geometry、build.js --plan 及只读 erc.js、drc.js、netcheck.js 属常规范围。其他脚本人点名才用。常规写盘记录方法名、完整脚本、保存重载与读回。
 - 以下三类在执行前列方法、脚本全文、影响对象和范围，获确认才执行：第 6 步 importChanges；删除/覆盖人工过孔、走线或铺铜；额外点名的 eda.js run --save 或其他非常规写盘脚本。记录同时命中的全部影响。
-- 任何步骤（含第 3 步改库、第 4 步改图）出错或检查未过时，保留已经写入的结果，停下来问用户。未经用户当轮明确同意，不得整版删除走线、过孔或铺铜，也不得用备份覆盖活工程或正在打开的文档。用户当轮明确同意回退后，先将当前版另存到工程外新路径并记录 SHA256，再按同意的范围回退。会话掉线、器件消失或文件损坏同样先停下询问。
+- 任何步骤（含第 3 步改库、第 4 步改图）出错或检查未过时，保留已经写入的结果，停下来问用户。未经用户当轮明确同意，不得整版删除走线、过孔或铺铜，也不得用备份覆盖活工程或正在打开的文档。用户当轮明确同意回退后，先将当前版另存到工程外新路径并记录 SHA256，再按同意的范围回退。会话掉线、器件消失或文件损坏同样先停下询问。严禁绕过官方 SDK 直接删改 `.epcb2/.esch2` 原始记录行（其中 `|||` 空载荷行属嘉立创正常删除墓碑记录）。第 8 步自动布线前须过 `check-copper --pre-autoroute` 阻断提前铺铜；改线后须先重灌已有铺铜再判间距 DRC；`startAutoRouting` 连续 2 次 0 提交或单轮 `repair` 写铜/探测 `invoke` 超过 5 次未使未通网加间距违例单调下降时，强制立即熔断停机并弹出三选一决策框，严禁自写临时寻路脚本。
 
 ## 证据与结论
 
-check-netlist 仅收含 components 或 parts 的 JSON 网表；跨网双端电阻须有非模板阻值或型号。0Ω、电感及磁珠跨网边须逐条列入 --allow-bridged-pair（如 AGND:GND,VBUS:VIN，无序匹配）。 check-placement 每个过孔必填正数 diameter_mm，按外圆检查全部焊盘，包括 smd:false 通孔盘。普通贴片同网压孔报 via_in_smd_pad；同网仅通孔盘或已确认的 epad:true 可放行。
+check-netlist 仅收含 components 或 parts 的 JSON 网表；跨网双端电阻须有非模板阻值或型号。0Ω、电感及磁珠跨网边须逐条列入 --allow-bridged-pair（如 AGND:GND,VBUS:VIN，无序匹配）；有参考网表时传 --reference-netlist 核对同网对去耦及上下拉阻容，已批准的参数变更列入 --allow-reference-diff。 check-placement 每个过孔必填正数 diameter_mm，按外圆检查全部焊盘，包括 smd:false 通孔盘。普通贴片同网压孔报 via_in_smd_pad；同网仅通孔盘或已确认的 epad:true 可放行。 check-copper 自动布线前传 --pre-autoroute 核查零铺铜，铺铜后核查不存在未灌满的空铺铜壳（unpoured_copper_region）。
 
 | 证据 | 能支持的结论 |
 |---|---|

@@ -72,10 +72,15 @@ class Checks(unittest.TestCase):
         for text in ("暂不"+start["quote"], start["quote"]+"，可以开始：布线", start["quote"]+"\n",start["quote"]+"\r附言"):
             check([dict(start,quote=text)],False)
         for stage,quote,ok in (
+            ("3","确认接棒输入与工艺偏好，可以开始：库冻结",True),
+            ("4","确认库冻结清单，可以开始：原理图绘制",True),
+            ("5","确认第 4 步自检通过，可以开始：原理图审查",True),
             ("6","可以开始：板框机械",True),
             ("6","(Recommended) 确认层叠与制板工艺方案，可以开始：板框机械",True),
+            ("7","确认板框机械与层叠基线，可以开始：摆件",True),
             ("8","确认布线规划单，可以开始：布线",True),
             ("8","1. (Recommended) 确认四段式布线规划单，可以开始：布线",True),
+            ("9","确认当前 PCB，可以开始：投板资料",True),
             ("8","暂缓，可以开始：布线",False),
             ("8","确认收到布线规划单，可以开始：布线",False),
             ("8","稍后决定，可以开始：布线",False),
@@ -345,6 +350,82 @@ class Checks(unittest.TestCase):
         for text in ["0603","R0402","RC0603","RES_0603","ABC100K","123","0","0.0"]:
             self.assertIsNone(verify.resistance_ohms(text))
         self.assertEqual(verify.resistance_ohms("0.0",allow_bare_zero=True),0.0)
+
+    def test_reference_netlist_passive_audit(self):
+        for text,expected in [("100nF",1e-7),("0.1uF",1e-7),("0.1µF 16V X7R",1e-7),("4u7",4.7e-6),
+                              ("1.0 µF ±10% 10V",1e-6),("18 pF C0G",18e-12),("10µF 0603",1e-5)]:
+            with self.subTest(text=text):
+                self.assertAlmostEqual(verify.capacitance_farads(text),expected)
+        for bad in ("0402","C0603","100","0uF","-1nF"):
+            self.assertIsNone(verify.capacitance_farads(bad))
+        ref_net = self.data("ref.enet", {
+            "parts": {
+                "C1": {"Value": "1.0µF"},
+                "C2": {"Value": "0.1µF"},
+                "C3": {"Value": "10µF"},
+                "C9": {"Value": "4.7µF"},
+                "R1": {"Value": "100k"},
+            },
+            "nets": {
+                "VDD": ["U1.1", "C1.1", "C2.1", "C3.1"],
+                "RST_N": ["U1.2", "R1.1"],
+                "LEGACY_IO": ["U1.3", "C9.1"],
+                "GND": ["U1.4", "C1.2", "C2.2", "C3.2", "C9.2", "R1.2"],
+            },
+        })
+        cur_bad = self.data("cur_bad.enet", {
+            "parts": {"C1": {"Value": "100nF"}, "R1": {"Value": "10kΩ"}},
+            "nets": {
+                "VDD": ["U1.1", "C1.1"],
+                "RST_N": ["U1.2", "R1.1"],
+                "GND": ["U1.4", "C1.2", "R1.2"],
+            },
+        })
+        res_bad = self.cli("check-netlist", False, netlist=cur_bad, reference_netlist=ref_net)
+        mismatch_pairs = [row[1] for row in res_bad["issues"] if row[0] == "reference_passive_mismatch"]
+        self.assertEqual(mismatch_pairs, [["GND", "RST_N"], ["GND", "VDD"]])
+        cur_good = self.data("cur_good.enet", {
+            "parts": {
+                "C1": {"Value": "1uF 10V"},
+                "C2": {"Value": "100nF"},
+                "C3": {"Value": "10uF"},
+                "R1": {"Value": "10kΩ"},
+            },
+            "nets": {
+                "VDD": ["U1.1", "C1.1", "C2.1", "C3.1"],
+                "RST_N": ["U1.2", "R1.1"],
+                "GND": ["U1.4", "C1.2", "C2.2", "C3.2", "R1.2"],
+            },
+        })
+        self.cli("check-netlist", False, netlist=cur_good, reference_netlist=ref_net)
+        self.cli("check-netlist", True, netlist=cur_good, reference_netlist=ref_net, allow_reference_diff="RST_N:GND")
+
+    def test_pre_autoroute_and_unpoured_copper(self):
+        base = {
+            "copper_layers": [1, 2],
+            "constraints": {"expected_stackup": [1, 2], "allowed_copper_layers": [1, 2], "min_width_mil": 6},
+            "lines": [{"net": "SIG1", "layer": 1, "start": [0, 0], "end": [20, 0], "width_mil": 6}],
+            "vias": [],
+            "pours": [],
+            "fills": [],
+            "check_angles": True,
+        }
+        clean_path = self.data("pre_clean.json", base)
+        run_ok = subprocess.run([sys.executable, "-B", str(SCRIPT), "check-copper", "--board", str(clean_path), "--pre-autoroute"],
+                                capture_output=True, text=True)
+        self.assertEqual((run_ok.returncode, json.loads(run_ok.stdout)["ok"]), (0, True), run_ok.stdout)
+        early_pour = dict(base, pours=[{"id": "p_top", "layer": 1, "net": "GND"}])
+        early_path = self.data("pre_pour.json", early_pour)
+        run_blk = subprocess.run([sys.executable, "-B", str(SCRIPT), "check-copper", "--board", str(early_path), "--pre-autoroute"],
+                                 capture_output=True, text=True)
+        blk_json = json.loads(run_blk.stdout)
+        self.assertEqual((run_blk.returncode, blk_json["ok"]), (1, False), blk_json)
+        self.assertIn(["pour_before_autoroute", 1, "GND"], blk_json["constraint_issues"])
+        # Post-route: unpoured shell blocked until filled loop exists
+        unpoured = self.cli("check-copper", False, board=early_path)
+        self.assertIn(["unpoured_copper_region", "p_top", 1, "GND"], unpoured["constraint_issues"])
+        poured = dict(early_pour, fills=[{"layer": 1, "net": "GND", "filled": True, "loops": [["R", -10, -10, 50, 50, 0]]}])
+        self.cli("check-copper", True, board=self.data("poured.json", poured))
 
     def test_bridge_values_and_pairs(self):
         nets={"AGND":["R1.1","U1.1"],"GND":["R1.2","L1.1"],"GNDA":["L1.2","C1.1"]}
@@ -783,7 +864,7 @@ class Repository(unittest.TestCase):
     def test_no_sample_board_leakage(self):
         # Assemble identifiers at runtime to scan this source and its bytecode too.
         fragments = [(b"sm",b"64"), (b"sm",b"_car"), (b"smart",b"media"),
-                     (b"k9s",b"1208"), (b"k9f",b"1208")]
+                     (b"k9s",b"1208"), (b"k9f",b"1208"), (b"usb",b"2240"), (b"usb",b"2440")]
         pattern = re.compile(b"|".join(a+b for a,b in fragments),re.I)
         for base,dirs,files in os.walk(ROOT):
             if Path(base)==ROOT:

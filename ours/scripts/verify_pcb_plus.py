@@ -905,11 +905,31 @@ def resistance_ohms(text, *, allow_bare_zero=False):
     return ohms
 
 
-def netlist(a):
-    data = read_json(a.netlist)
+def capacitance_farads(text):
+    text = text.strip()
+    main = re.sub(r"(?:\s+(?:[±+]?\d+(?:\.\d+)?%|\d+(?:\.\d+)?\s*V|X[578][R-U]|C0G|NP0|Y5V|01005|0201|0402|0603|0805|1206|1210))+$",
+                  "", text, flags=re.I)
+    rkm = re.fullmatch(r"(\d*)([pnuµμm])(\d+)\s*F?", main, re.I)
+    if rkm:
+        number = (rkm[1] or "0") + "." + rkm[3]
+        unit = rkm[2]
+    else:
+        explicit = re.fullmatch(r"(\d+(?:\.\d+)?|\.\d+)\s*(pF|nF|uF|µF|μF|mF|F)", main, re.I)
+        if not explicit:
+            return None
+        number, unit = explicit.groups()
+        unit = unit[0] if len(unit) > 1 else "F"
+    factor = {"p":1e-12, "n":1e-9, "u":1e-6, "µ":1e-6, "μ":1e-6, "m":1e-3, "f":1.0}[unit.lower()]
+    farads = float(number) * factor
+    if not math.isfinite(farads) or farads <= 0:
+        return None
+    return farads
+
+
+def parse_netlist_graph(data):
     require(isinstance(data,dict) and ("components" in data or isinstance(data.get("parts"),dict)),
             "JSON component netlist required")
-    parts = data.get("parts", {})
+    parts = dict(data.get("parts", {}))
     nets = defaultdict(set)
     owners = {}
     def attach(net,ref,pin):
@@ -936,6 +956,59 @@ def netlist(a):
                     ref,number = pin["ref"],pin["pin"]
                 attach(name,ref,number)
     require(nets, "empty netlist")
+    return parts, nets, owners
+
+
+def passive_pair_counts(parts, owners):
+    by_ref = defaultdict(list)
+    for (ref, _), name in owners.items():
+        by_ref[ref].append(name)
+    grouped = defaultdict(Counter)
+    for ref, names in by_ref.items():
+        if len(names) != 2 or names[0] == names[1]:
+            continue
+        if re.fullmatch(r"C\d+", ref, re.I):
+            kind, parser, unit = "C", capacitance_farads, "F"
+        elif re.fullmatch(r"R\d+", ref, re.I):
+            kind, parser, unit = "R", lambda s: resistance_ohms(s, allow_bare_zero=True), "Ω"
+        else:
+            continue
+        part = parts.get(ref, {})
+        parsed_val = None
+        raw_fallback = None
+        for props in (part.get("props", {}), part):
+            if not isinstance(props, dict):
+                continue
+            for key in ("Value", "value", "LCSC Part Name", "Manufacturer Part", "DeviceName"):
+                val = props.get(key)
+                if isinstance(val, (str, int, float)) and not isinstance(val, bool):
+                    text = str(val).strip()
+                    if text and not text.startswith("={"):
+                        if raw_fallback is None and key in ("Value", "value"):
+                            raw_fallback = text
+                        cand = parser(text) if kind == "C" else resistance_ohms(text, allow_bare_zero=key in ("Value", "value"))
+                        if cand is not None:
+                            parsed_val = f"{cand:.4g}{unit}"
+                            break
+            if parsed_val is not None:
+                break
+        token = parsed_val or (f"raw:{raw_fallback}" if raw_fallback else "unspecified")
+        grouped[frozenset(names)][(kind, token)] += 1
+    return grouped
+
+
+def parse_net_pairs(spec, error_msg):
+    pairs = set()
+    for pair in (spec or "").split(","):
+        if pair.strip():
+            names = [v.strip() for v in pair.split(":")]
+            require(len(names)==2 and all(names) and names[0]!=names[1], error_msg)
+            pairs.add(frozenset(names))
+    return pairs
+
+
+def netlist(a):
+    parts, nets, owners = parse_netlist_graph(read_json(a.netlist))
     issues = []
     prefixes = tuple(p.strip() for p in (a.allow_single_pin_prefix or "").split(",") if p.strip())
     for name,pins in nets.items():
@@ -950,12 +1023,7 @@ def netlist(a):
     by_ref = defaultdict(list)
     for (ref,pin),name in owners.items():
         by_ref[ref].append(name)
-    allowed = set()
-    for pair in (a.allow_bridged_pair or "").split(","):
-        if pair:
-            names = [v.strip() for v in pair.split(":")]
-            require(len(names)==2 and all(names) and names[0]!=names[1],"invalid bridge pair")
-            allowed.add(frozenset(names))
+    allowed = parse_net_pairs(a.allow_bridged_pair, "invalid bridge pair")
     for ref,names in by_ref.items():
         if len(names)!=2 or names[0]==names[1]:
             continue
@@ -995,6 +1063,19 @@ def netlist(a):
         groups.append(sorted(group))
         if any(frozenset((x,y)) not in allowed for x in group for y in bridges[x]):
             issues.append(["unapproved_bridged_domain",sorted(group)])
+    if getattr(a, "reference_netlist", None):
+        ref_parts, ref_nets, ref_owners = parse_netlist_graph(read_json(a.reference_netlist))
+        waived_diffs = parse_net_pairs(getattr(a, "allow_reference_diff", None), "invalid reference diff pair")
+        ref_grouped = passive_pair_counts(ref_parts, ref_owners)
+        cur_grouped = passive_pair_counts(parts, owners)
+        active_nets = set(nets)
+        for pair in sorted(ref_grouped, key=lambda s: sorted(s)):
+            if not (pair <= active_nets) or pair in waived_diffs:
+                continue
+            missing = ref_grouped[pair] - cur_grouped.get(pair, Counter())
+            if missing:
+                fmt = lambda cnt: [f"{k}:{v}x{n}" for (k, v), n in sorted(cnt.items())]
+                issues.append(["reference_passive_mismatch", sorted(pair), fmt(missing), fmt(cur_grouped.get(pair, Counter()))])
     return {"ok": not issues, "issues": issues, "bridged_domains": groups}
 
 
@@ -1134,8 +1215,12 @@ def placement(a):
 
 def copper(a):
     board = read_json(a.board)
+    pre_autoroute = bool(getattr(a, "pre_autoroute", False))
     vias = board.get("vias", [])
     requests = board.get("requests", [])
+    pours = board.get("pours", [])
+    fills = board.get("fills", [])
+    require(isinstance(pours, list) and isinstance(fills, list), "pours and fills must be lists")
     constraints = board.get("constraints",{})
     constraint_issues = stackup_issues(board,constraints)
     allowed = constraints.get("allowed_copper_layers")
@@ -1148,9 +1233,21 @@ def copper(a):
     for key in ("min_width_mil","min_via_diameter_mm","min_via_hole_mm"):
         if key in constraints:
             require(finite(constraints[key])>0,"invalid "+key)
-    require(requests or constraints or board.get("check_angles") or board.get("cutouts_mm") or board.get("cutouts_mil"),
+    require(pre_autoroute or requests or constraints or pours or board.get("check_angles") or board.get("cutouts_mm") or board.get("cutouts_mil"),
             "no copper paths specified")
-    paths = inspect(requests, board["lines"], board.get("fills",[]), vias)
+    if pre_autoroute:
+        seen_pours = set()
+        for item in (*pours, *fills):
+            tag = (item.get("layer"), item.get("net"))
+            if tag not in seen_pours:
+                seen_pours.add(tag)
+                constraint_issues.append(["pour_before_autoroute", item.get("layer"), item.get("net")])
+        paths = []
+    else:
+        for p in pours:
+            if not any(f.get("layer")==p.get("layer") and f.get("net")==p.get("net") and f.get("filled") for f in fills):
+                constraint_issues.append(["unpoured_copper_region", p.get("id"), p.get("layer"), p.get("net")])
+        paths = inspect(requests, board["lines"], fills, vias)
     angles_found, cutout_issues = [], []
     joints = defaultdict(list)
     clearance = finite(board.get("clearance_mm",0)) / 0.0254
@@ -1295,7 +1392,7 @@ def main():
     for name, handler, required, optional in (
         ("check-approval",approval,"project stage input-file","input-tag repair-quote enet-file approvals routing-plan placement-baseline"),
         ("slice-pdf",slice_pdf,"pdf out-dir vendor mpn package","pages"),
-        ("check-netlist",netlist,"netlist","allow-single-pin-prefix allow-bridged-pair"),
+        ("check-netlist",netlist,"netlist","allow-single-pin-prefix allow-bridged-pair reference-netlist allow-reference-diff"),
         ("check-placement",placement,"current","locked-baseline ratsnest-eval"),
         ("check-copper",copper,"board",""),
         ("check-fab",fab,"gerber bom cpl spec","out-clean-cpl empty-reason out-report"),
@@ -1306,6 +1403,8 @@ def main():
             sub.add_argument("--"+key,required=True, choices=list(STEPS) if key=="stage" else None)
         for key in optional.split():
             sub.add_argument("--"+key,choices=sorted(HASH_TAGS) if key=="input-tag" else None)
+        if name=="check-copper":
+            sub.add_argument("--pre-autoroute",action="store_true")
         if name=="check-fab":
             sub.add_argument("--allow-empty-copper",action="append",type=int)
     args = parser.parse_args()
