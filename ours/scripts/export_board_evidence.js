@@ -21,9 +21,10 @@ return await (async () => {
       if (!Number.isInteger(l.zIndex) || !l.kind) throw Error("Invalid stackup layer");
     }
     layers.sort((a,b)=>a.zIndex-b.zIndex);
-    const ids = layers.filter(l=>l.kind==="copper").map(l=>l.layerId);
+    const copper = layers.filter(l=>l.kind==="copper");
+    const ids = copper.map(l=>l.layerId);
     if (!ids.length || !ids.every(id=>Number.isInteger(id) && id>0) || new Set(ids).size!==ids.length
-        || new Set(layers.map(l=>l.zIndex)).size!==layers.length) throw Error("Invalid stackup order or copper IDs");
+        || new Set(copper.map(l=>l.zIndex)).size!==copper.length) throw Error("Invalid stackup order or copper IDs");
     evidence.stackup = {total_thickness:positive(raw.totalThickness),unit:raw.unit,layers};
     evidence.copper_layers = ids;
   }
@@ -74,9 +75,14 @@ return await (async () => {
   for (const poly of await eda.pcb_PrimitivePolyline.getAll()) {
     if (poly.getState_Layer()!==11) continue;
     const src=poly.getState_Polygon().getSource();
-    if (src[0]==="R" && !src.slice(5).some(Boolean)) {
-      const [,x,y,w,h]=src;
-      pieces.push([[x,y],[x+w,y],[x+w,y+h],[x,y+h],[x,y]]);
+    const unrotatedRect = src[0]==="R" && src.length>=5 && !src[5]
+      && (src.length<7 || [0,1,false,true,null,undefined].includes(src[6]))
+      && !src.slice(7).some(Boolean);
+    if (unrotatedRect) {
+      const x=number(src[1]), y=number(src[2]), w=positive(src[3]), h=positive(src[4]);
+      pieces.push([[x,y],[x+w,y],[x+w,y-h],[x,y-h],[x,y]]);
+    } else if (src[0]==="R") {
+      throw Error("Rotated or rounded rectangle requires explicit polygon path");
     } else {
       const coords=src.filter(v=>v!=="L").map(number), path=[];
       if (coords.length%2 || coords.length<4) throw Error("Unsupported outline path");

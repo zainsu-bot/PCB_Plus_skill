@@ -88,7 +88,14 @@ STAGE_START_QUOTES = {
     "8": {"确认布线规划单，可以开始：布线", "确认四段式布线规划单，可以开始：布线"},
     "9": {"可以开始：投板资料", "确认当前 PCB，可以开始：投板资料"},
 }
-REFUSAL = r"不|未|暂|拒|禁|勿|否|退|缓|取消|停止|待定|延后|收到|稍后|待议|再议|再看|考虑|观望"
+REFUSAL = (
+    r"^(?:不|否|勿|拒|禁|退)(?:[，。、\s]|$)"
+    r"|(?:^|[，。；、\s])(?:不同意|不批准|不放行|不授权|不许|不准|不可(?:以)?|不能|不要(?:返修|修复|修改|改动|执行|继续|开工))"
+    r"|未批准|未同意|未授权|未确认|未放行|暂不|暂勿|暂缓|延缓"
+    r"|拒绝|否决|退回重议|严禁开工|禁止(?:返修|修复|开工)|切勿(?:返修|修复|开工)"
+    r"|(?:^|[，。；、\s])(?:取消(?:返修|修复|本轮|本次)?|停止(?:返修|修复|作业|执行)?)(?:[，。；、\s]|$)"
+    r"|待定|延后|确认收到|仅收到|^收到(?:[，。、\s]|$)|稍后|待议|再议|再看|考虑|观望"
+)
 
 
 def validate_entry(entry, locks):
@@ -504,10 +511,24 @@ def convert(value, source, target):
     return finite(value) * (0.0254 if source == "pcb" else 1 / 0.0254)
 
 
+def norm_pcb_net(name):
+    return name.strip().upper() if isinstance(name, str) else ""
+
+
+def same_pcb_net(a, b):
+    na, nb = norm_pcb_net(a), norm_pcb_net(b)
+    return bool(na and na == nb)
+
+
 def ring(source):
-    if len(source)>=6 and source[0]=="R" and all(isinstance(v,(int,float)) for v in source[1:]) and not any(source[5:]):
+    if (len(source)>=5 and source[0]=="R"
+            and all(isinstance(v,(int,float)) and not isinstance(v,bool) for v in source[1:5])
+            and source[3]>0 and source[4]>0
+            and not (source[5] if len(source)>5 else 0)
+            and (len(source)<7 or source[6] in (0,1,False,True,None))
+            and not any(source[7:])):
         x,y,w,h=source[1:5]
-        return [(x,y),(x+w,y),(x+w,y+h),(x,y+h)]
+        return [(x,y),(x+w,y),(x+w,y-h),(x,y-h)]
     points,curves=polygon_path(source)
     if curves:
         raise ValueError("curved polygon requires boundary checks")
@@ -578,7 +599,7 @@ def intersects(a,b,c,d):
 def reference_ok(path, fills, req, plane_layer):
     continuous=False
     for fill in fills:
-        if fill["layer"]!=plane_layer or fill["net"]!=req["plane_net"] or not fill["filled"]:
+        if fill["layer"]!=plane_layer or not same_pcb_net(fill.get("net"),req["plane_net"]) or not fill["filled"]:
             continue
         try:
             scale=fill.get("unit_mil",1)
@@ -638,12 +659,12 @@ def inspect(requests,lines,fills,vias=()):
         start,end=[grid(convert(v,"mm","pcb") for v in req[k]) for k in ("start_mm","end_mm")]
         segments = defaultdict(list)
         points = defaultdict(set)
-        layers = {line["layer"] for line in lines if line["net"] == req["net"]}
+        layers = {line["layer"] for line in lines if same_pcb_net(line.get("net"), req["net"])}
         start = (*start, req["layer"])
         end = (*end, req.get("end_layer", req["layer"]))
         other_layer = bool(layers - {req["layer"]})
         for line in lines:
-            if line["net"] == req["net"]:
+            if same_pcb_net(line.get("net"), req["net"]):
                 layer = line["layer"]
                 a,b = map(grid,(line["start"],line["end"]))
                 segments[layer].append((a,b))
@@ -660,7 +681,7 @@ def inspect(requests,lines,fills,vias=()):
         start = anchor(start[:2],start[2])
         end = anchor(end[:2],end[2])
         for via in vias:
-            if via["net"] != req["net"]:
+            if not same_pcb_net(via.get("net"), req["net"]):
                 continue
             pos = grid(via_position(via))
             connected = sorted(layers.intersection(via.get("layers", layers)))
@@ -1198,6 +1219,18 @@ def placement(a):
             require(expected in (-1,1), "invalid expected_sign")
             if area*expected<=1e-9:
                 issues.append(["three_point_orientation",ref])
+    if board.get("outline") is not None:
+        outline_pts = [tuple(xy(p)) for p in board["outline"]]
+        if len(outline_pts)>=2 and outline_pts[0]==outline_pts[-1]:
+            outline_pts.pop()
+        require(len(set(outline_pts))>=3, "invalid outline")
+        for pad in pads:
+            px, py = finite(pad["x_mm"])/0.0254, finite(pad["y_mm"])/0.0254
+            half_mil = max(finite(pad.get("diameter_mm", pad.get("width_mm", 0))),
+                           finite(pad.get("height_mm", 0))) / 0.0508 + 0.5
+            if not interior((px, py), [outline_pts]) and all(
+                    clear_of_circle(c, d, (px, py), half_mil) for c, d in edges(outline_pts) if c != d):
+                issues.append(["pad_outside_outline", pad.get("ref"), pad.get("number")])
     require(isinstance(board["vias"],list),"vias must be a list")
     require(not board["vias"] or pads, "missing_pads_for_via_check")
     for via in board["vias"]:
@@ -1206,11 +1239,15 @@ def placement(a):
         for pad in pads:
             overlap = pad_overlap(pad,finite(via["x_mm"]),finite(via["y_mm"]),radius)
             if overlap:
-                if not via.get("net") or not pad.get("net") or via["net"]!=pad["net"]:
+                if not same_pcb_net(via.get("net"), pad.get("net")):
                     issues.append(["netless_via_in_pad",via,pad.get("number")])
                 elif pad.get("smd") is not False and pad.get("epad") is not True:
                     issues.append(["via_in_smd_pad",via,pad.get("number")])
     return {"ok":not issues,"issues":issues,"ranking":angles(a.ratsnest_eval) if a.ratsnest_eval else []}
+
+
+WIDTH_QUANT_TOL_MIL = 0.05
+VIA_QUANT_TOL_MM = 0.003
 
 
 def copper(a):
@@ -1229,7 +1266,7 @@ def copper(a):
     net_limits = defaultdict(list)
     for req in requests:
         if "allowed_layers" in req:
-            net_limits[req["net"]].append(layer_ids(req["allowed_layers"],"allowed_layers"))
+            net_limits[norm_pcb_net(req["net"])].append(layer_ids(req["allowed_layers"],"allowed_layers"))
     for key in ("min_width_mil","min_via_diameter_mm","min_via_hole_mm"):
         if key in constraints:
             require(finite(constraints[key])>0,"invalid "+key)
@@ -1238,14 +1275,14 @@ def copper(a):
     if pre_autoroute:
         seen_pours = set()
         for item in (*pours, *fills):
-            tag = (item.get("layer"), item.get("net"))
+            tag = (item.get("layer"), norm_pcb_net(item.get("net")))
             if tag not in seen_pours:
                 seen_pours.add(tag)
                 constraint_issues.append(["pour_before_autoroute", item.get("layer"), item.get("net")])
         paths = []
     else:
         for p in pours:
-            if not any(f.get("layer")==p.get("layer") and f.get("net")==p.get("net") and f.get("filled") for f in fills):
+            if not any(f.get("layer")==p.get("layer") and same_pcb_net(f.get("net"), p.get("net")) and f.get("filled") for f in fills):
                 constraint_issues.append(["unpoured_copper_region", p.get("id"), p.get("layer"), p.get("net")])
         paths = inspect(requests, board["lines"], fills, vias)
     angles_found, cutout_issues = [], []
@@ -1267,11 +1304,22 @@ def copper(a):
                 if a!=b and any(not clear_of_circle(a,b,p,r) for p in (c,d)):
                     return True
         return False
+    pads = list(board.get("pads",[]))
+    parts = board.get("components",[])
+    for part in parts.values() if isinstance(parts,dict) else parts:
+        pads.extend(part.get("pads",[]))
+    canon_nets = {}
+    for item in (*pads, *vias, *board["lines"]):
+        raw_net = item.get("net")
+        nk = norm_pcb_net(raw_net)
+        if nk and nk not in canon_nets:
+            canon_nets[nk] = raw_net.strip()
     for i,line in enumerate(board["lines"]):
         layer = line["layer"]
-        if (allowed is not None and layer not in allowed) or any(layer not in limit for limit in net_limits.get(line["net"],())):
+        line_nk = norm_pcb_net(line.get("net"))
+        if (allowed is not None and layer not in allowed) or any(layer not in limit for limit in net_limits.get(line_nk,())):
             constraint_issues.append(["disallowed_copper_layer",i,layer])
-        if "min_width_mil" in constraints and finite(line["width_mil"])<constraints["min_width_mil"]:
+        if "min_width_mil" in constraints and finite(line["width_mil"])+WIDTH_QUANT_TOL_MIL<constraints["min_width_mil"]:
             constraint_issues.append(["trace_width_below_min",i,line["width_mil"]])
         a,b = xy(line["start"]),xy(line["end"])
         if loops:
@@ -1279,22 +1327,18 @@ def copper(a):
             require(width>0,"invalid trace width")
             if collides(a,b,width/2+clearance):
                 cutout_issues.append(["line",i])
-        if board.get("check_angles") and a!=b and line.get("net"):
+        if board.get("check_angles") and a!=b and line_nk:
             for center,tip in ((a,b),(b,a)):
-                key = (line["net"],line["layer"],tuple(center))
+                key = (canon_nets[line_nk],line["layer"],tuple(center))
                 joints[key].append(tip)
-    pads = list(board.get("pads",[]))
-    parts = board.get("components",[])
-    for part in parts.values() if isinstance(parts,dict) else parts:
-        pads.extend(part.get("pads",[]))
     for key,incident in joints.items():
         if len(incident)<2:
             continue
         net,layer,center = key
-        if any(p.get("net")==net and p.get("layer") in (layer,12)
+        if any(same_pcb_net(p.get("net"), net) and p.get("layer") in (layer,12)
                and pad_overlap(p,center[0]*0.0254,center[1]*0.0254,0) for p in pads):
             continue
-        if any(v.get("net")==net and layer in v.get("layers",[layer])
+        if any(same_pcb_net(v.get("net"), net) and layer in v.get("layers",[layer])
                and dist(center,via_position(v))*0.0508<=finite(v["diameter_mm"]) for v in vias):
             continue
         branch = len(incident)>2
@@ -1305,12 +1349,12 @@ def copper(a):
                 if 0 < angle < (89.5 if branch else 134.5):
                     angles_found.append(["acute_branch",key,angle] if branch else [key,angle])
     for i,via in enumerate(vias):
-        if "min_via_diameter_mm" in constraints and finite(via["diameter_mm"])<constraints["min_via_diameter_mm"]:
+        if "min_via_diameter_mm" in constraints and finite(via["diameter_mm"])+VIA_QUANT_TOL_MM<constraints["min_via_diameter_mm"]:
             constraint_issues.append(["via_diameter_below_min",i,via["diameter_mm"]])
         if "min_via_hole_mm" in constraints:
             hole = finite(via.get("hole_diameter_mm"))
             require(0<hole<finite(via["diameter_mm"]),"invalid via hole diameter")
-            if hole<constraints["min_via_hole_mm"]:
+            if hole+VIA_QUANT_TOL_MM<constraints["min_via_hole_mm"]:
                 constraint_issues.append(["via_hole_below_min",i,hole])
         if not loops:
             continue

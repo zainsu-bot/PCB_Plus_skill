@@ -424,7 +424,7 @@ class Checks(unittest.TestCase):
         # Post-route: unpoured shell blocked until filled loop exists
         unpoured = self.cli("check-copper", False, board=early_path)
         self.assertIn(["unpoured_copper_region", "p_top", 1, "GND"], unpoured["constraint_issues"])
-        poured = dict(early_pour, fills=[{"layer": 1, "net": "GND", "filled": True, "loops": [["R", -10, -10, 50, 50, 0]]}])
+        poured = dict(early_pour, fills=[{"layer": 1, "net": "GND", "filled": True, "loops": [["R", -10, 40, 50, 50, 0]]}])
         self.cli("check-copper", True, board=self.data("poured.json", poured))
 
     def test_bridge_values_and_pairs(self):
@@ -524,9 +524,11 @@ class Checks(unittest.TestCase):
         req=dict(id="A",net="A",layer=1,end_layer=2,plane_layers={"1":2,"2":1},
                  plane_net="GND",start_mm=[0,0],end_mm=[2.54,0],max_mm=3)
         lines=[dict(net="A",layer=k,start=[x,0],end=[x+50,0]) for k,x in ((1,0),(2,50))]
-        fills=[dict(layer=k,net="GND",filled=True,loops=[["R",-5,-5,110,10,0]]) for k in (1,2)]
+        fills=[dict(layer=k,net="GND",filled=True,loops=[["R",-5,5,110,10,0]]) for k in (1,2)]
         via=dict(x_mm=1.27,y_mm=0,net="A")
-        self.assertAlmostEqual(verify.inspect([req],lines,fills,[via])[0]["length_mm"],2.54)
+        first=verify.inspect([req],lines,fills,[via])[0]
+        self.assertTrue(first["passed"])
+        self.assertAlmostEqual(first["length_mm"],2.54)
         self.assertFalse(verify.inspect([req],lines,fills[:1],[via])[0]["passed"])
         via["layers"]=[1]
         self.assertFalse(verify.inspect([req],lines,fills,[via])[0]["passed"])
@@ -539,9 +541,11 @@ class Checks(unittest.TestCase):
         const api=(...objects)=>({getAll:async()=>objects});
         const c=object({PrimitiveId:'c',Designator:'U1',X:100,Y:0,Layer:1,Rotation:0,Footprint:{name:'pkg'}});
         const p=object({PrimitiveId:'p',PadNumber:'EP',X:50,Y:0,Layer:1,Rotation:0,Net:'GND',Pad:['RECT',30,30]});
-        const poly=object({Layer:11,Polygon:{getSource:()=>['R',0,0,200,200,0]}});
+        const poly=object({Layer:11,Polygon:{getSource:()=>['R',0,100,200,200,0,1]}});
         const eda={pcb_Layer:{getStackup:()=>({totalThickness:1.6,unit:'mm',layers:[
-          {kind:'copper',layerId:2,zIndex:3},{kind:'dielectric',zIndex:1},{kind:'copper',layerId:1,zIndex:0}]})},
+          {kind:'copper',layerId:2,zIndex:9000},{kind:'copper',layerId:16,zIndex:1003},
+          {kind:'dielectric',layerId:361,zIndex:1001},{kind:'copper',layerId:15,zIndex:1001},
+          {kind:'copper',layerId:1,zIndex:1000}]})},
           dmt_Pcb:{getCurrentPcbInfo:()=>({uuid:'pcb'})},pcb_Document:{getCanvasOrigin:()=>({x:3,y:4})},
           pcb_PrimitiveComponent:{...api(c),getAllPinsByPrimitiveId:()=>[p]},pcb_PrimitivePad:api(p),
           pcb_PrimitiveVia:api(object({X:50,Y:0,Net:'GND',Diameter:10,HoleDiameter:4,ViaType:0})),
@@ -550,8 +554,8 @@ class Checks(unittest.TestCase):
         new AsyncFunction('eda',fs.readFileSync(process.argv[1],'utf8'))(eda).then(v=>console.log(JSON.stringify(v)));
         """
         board=json.loads(subprocess.check_output(["node","-e",mock,str(script)]))
-        self.assertEqual(board["copper_layers"],[1,2])
-        self.assertEqual([l["zIndex"] for l in board["stackup"]["layers"]],[0,1,3])
+        self.assertEqual(board["copper_layers"],[1,15,16,2])
+        self.assertEqual(board["outline"],[[0,100],[200,100],[200,-100],[0,-100],[0,100]])
         self.assertEqual(board["stackup"]["total_thickness"],1.6)
         self.assertAlmostEqual(board["vias"][0]["hole_diameter_mm"],4*.0254)
         self.assertEqual(len(board["pads"]),1)
@@ -567,7 +571,7 @@ class Checks(unittest.TestCase):
                  start_mm=[0,0],end_mm=[2.54,0],max_mm=3)
         lines=[dict(net="A",layer=layer,start=a,end=b) for layer,a,b in
                ((1,[.03,.04],[49.97,.04]),(2,[50.03,-.04],[100.03,-.04]))]
-        loops=[["R",-1,-1,110,4,0],[12,0,"L",12,1],[15,0,15,1]]
+        loops=[["R",-1,3,110,4,0],[12,0,"L",12,1],[15,0,15,1]]
         fill=dict(layer=3,net="G",filled=True,loops=loops)
         via=dict(x=50,y=0,net="A")
         def passes():
@@ -576,7 +580,7 @@ class Checks(unittest.TestCase):
         req["start_mm"]=[-.2*.0254,0]
         self.assertFalse(passes())
         req["start_mm"]=[0,0]
-        loops.append(["R",10,-.5,2,1,0])
+        loops.append(["R",10,.5,2,1,0])
         self.assertFalse(passes())
 
     def test_branches_and_anchors(self):
@@ -691,7 +695,7 @@ class Checks(unittest.TestCase):
         self.assertIn("error",check(False))
         board.update(constraints={},vias=[],requests=[dict(id="A",net="A",layer=2,plane_net="G",plane_layer=1,
                      start_mm=[0,0],end_mm=[2.54,0],max_mm=4,allowed_layers=[1])],
-                     fills=[dict(net="G",layer=1,filled=True,loops=[["R",-10,-10,120,20,0]])])
+                     fills=[dict(net="G",layer=1,filled=True,loops=[["R",-10,10,120,20,0]])])
         result=check(False)
         self.assertEqual(result["paths"][0]["disallowed_layers"],[2])
         self.assertFalse(result["paths"][0]["passed"])
@@ -701,7 +705,7 @@ class Checks(unittest.TestCase):
         req=dict(id="A",net="A",layer=1,plane_net="G",plane_layer=2,
                  start_mm=[0,0],end_mm=[2.54,0],max_mm=3)
         line=dict(net="A",layer=1,start=[0,0],end=[100,0])
-        fill=dict(net="G",layer=2,filled=True,loops=[["R",-5,-5,110,10,0],["R",40,-2,10,4,0]])
+        fill=dict(net="G",layer=2,filled=True,loops=[["R",-5,5,110,10,0],["R",40,2,10,4,0]])
         board=dict(requests=[req],lines=[line],fills=[fill])
         def check(ok):
             return self.cli("check-copper",ok,board=self.data("split",board))
@@ -735,7 +739,7 @@ class Checks(unittest.TestCase):
                  start_mm=[0,0],end_mm=[2.54,0],max_mm=4)
         pts=[[0,0],[0,20],[100,20],[100,0]]
         lines=[dict(net="CLK",layer=1,start=x,end=y) for x,y in zip(pts,pts[1:])]
-        fill=dict(layer=2,net="GND",filled=True,loops=[["R",-10,-10,120,40,0]])
+        fill=dict(layer=2,net="GND",filled=True,loops=[["R",-10,30,120,40,0]])
         board=dict(requests=[req],lines=lines,fills=[fill])
         def check(ok):
             return self.cli("check-copper",ok,board=self.data("copper",board))["paths"][0]
@@ -743,8 +747,86 @@ class Checks(unittest.TestCase):
         req["max_mm"]=3
         check(False)
         req["max_mm"]=4
-        fill["loops"].append(["R",50,10,4,15,0])
+        fill["loops"].append(["R",50,25,4,15,0])
         self.assertFalse(check(False)["reference_continuous"])
+
+    def test_rect_top_left_and_pad_outline(self):
+        # JLC EDA ["R", x, y, w, h, rot, isCCW, round] has (x, y) as top-left -> [y-h, y]
+        for rect in (["R",0,0,200,100],["R",0,0,200,100,0],["R",0,0,200,100,0,1],["R",0,0,200,100,0,1,0]):
+            self.assertEqual(verify.ring(rect),[(0,0),(200,0),(200,-100),(0,-100)])
+        for bad in (["R",0,0,200,100,45,0,0],["R",0,0,200,100,0,0,10]):
+            with self.assertRaises(ValueError):
+                verify.ring(bad)
+        # Flipped negative-Y outline ["R", 0, 0, 200, 100] -> y in [-100, 0] mil; pad at +50 mil must fail
+        neg_outline = [[0,0],[200,0],[200,-100],[0,-100],[0,0]]
+        pad_pos = dict(ref="U1",number="1",x_mm=50*0.0254,y_mm=50*0.0254,width_mm=0.5,height_mm=0.5,net="SIG")
+        res = self.cli("check-placement",False,current=self.data("off_outline",
+                       {"components":{"U1":{}},"outline":neg_outline,"pads":[pad_pos],"vias":[]}))
+        self.assertEqual(res["issues"],[["pad_outside_outline","U1","1"]])
+        # Castellated stamp-hole pad centered right on board edge y=0 passes
+        castellated = dict(pad_pos,y_mm=0)
+        self.cli("check-placement",True,current=self.data("edge_outline",
+                 {"components":{"U1":{}},"outline":neg_outline,"pads":[castellated],"vias":[]}))
+
+    def test_autorouter_case_and_width_quantization(self):
+        constraints = dict(expected_stackup=[1,2],allowed_copper_layers=[1,2],
+                           min_width_mil=6,min_via_diameter_mm=0.4,min_via_hole_mm=0.2)
+        pads = [
+            dict(ref="U1",number="1",layer=1,x_mm=0,y_mm=0,width_mm=0.5,height_mm=0.5,net="nRESET"),
+            dict(ref="U2",number="2",layer=2,x_mm=2.54,y_mm=0,width_mm=0.5,height_mm=0.5,net="nRESET"),
+        ]
+        # Autorouter writes UPPERCASE net name and 5.979985 mil quantized trace width
+        lines = [
+            dict(net="NRESET",layer=1,start=[0,0],end=[50,0],width_mil=5.979985),
+            dict(net="NRESET",layer=2,start=[50,0],end=[100,0],width_mil=5.979985),
+        ]
+        vias = [dict(net="NRESET",x_mm=1.27,y_mm=0,diameter_mm=0.398,hole_diameter_mm=0.198)]
+        pours = [dict(id="p1",layer=2,net="gnd"), dict(id="p2",layer=1,net="gnd")]
+        fills = [
+            dict(layer=2,net="GND",filled=True,loops=[["R",-10,10,120,20,0]]),
+            dict(layer=1,net="GND",filled=True,loops=[["R",-10,10,120,20,0]]),
+        ]
+        req = dict(id="RST",net="nRESET",layer=1,end_layer=2,plane_layers={"1":2,"2":1},
+                   plane_net="gnd",start_mm=[0,0],end_mm=[2.54,0],max_mm=3,allowed_layers=[1,2])
+        board = dict(copper_layers=[1,2],constraints=constraints,pads=pads,lines=lines,
+                     vias=vias,pours=pours,fills=fills,requests=[req],check_angles=True)
+        ok_res = self.cli("check-copper",True,board=self.data("autoroute_ok",board))
+        self.assertTrue(ok_res["paths"][0]["passed"])
+        # Same-net through-hole pad with mixed-case vs uppercase via passes check-placement
+        tht_pad = dict(ref="J1",number="1",layer=12,smd=False,x_mm=1.27,y_mm=0,width_mm=0.8,height_mm=0.8,net="nRESET")
+        self.cli("check-placement",True,current=self.data("case_place",
+                 {"copper_layers":[1,2],"components":{"J1":{}},"pads":[tht_pad],"vias":vias}))
+        # Width / via dimensions genuinely below tolerance still fail
+        lines[0]["width_mil"] = 5.94
+        vias[0]["diameter_mm"] = 0.395
+        vias[0]["hole_diameter_mm"] = 0.195
+        bad_res = self.cli("check-copper",False,board=self.data("autoroute_bad",board))
+        self.assertEqual({i[0] for i in bad_res["constraint_issues"]},
+                         {"trace_width_below_min","via_diameter_below_min","via_hole_below_min"})
+
+    def test_repair_quote_technical_negations(self):
+        locks = {"api": "a"*40}
+        base = dict(workflow="7step-v2",stage="6",kind="repair",project=str((self.root/"b.eprj3").resolve()),
+                    input="project-sha256:"+"b"*64,at="2026-12-07T10:00:00Z",official=locks,targets=["stackup"])
+        for valid_quote in (
+            "修第4步原理图ERC，保留现有图，不要整图回滚。",
+            "因无头SDK物理叠层接口不支持4层zIndex去重，切回2层标准叠层并读回零铜基线。",
+            "回退到双层板框基线并补连2条未通网，不要动其余28条已通信号，禁止删改板框。",
+            "删除取消提前铺设的旧铜皮并重跑检查。",
+        ):
+            verify.validate_entry(dict(base, quote=valid_quote), locks)
+        for refusal_quote in (
+            "不要修复 U1",
+            "不同意修改叠层",
+            "禁止开工",
+            "取消返修",
+            "停止执行",
+            "暂缓处理",
+            "确认收到报告",
+            "不，先等等",
+        ):
+            with self.assertRaisesRegex(ValueError, "invalid repair quote or stage"):
+                verify.validate_entry(dict(base, quote=refusal_quote), locks)
 
     def test_fab(self):
         spec={"stackup":[1,2],"components":{"J1":{"bom_exclude":True},
