@@ -399,6 +399,23 @@ class Checks(unittest.TestCase):
         })
         self.cli("check-netlist", False, netlist=cur_good, reference_netlist=ref_net)
         self.cli("check-netlist", True, netlist=cur_good, reference_netlist=ref_net, allow_reference_diff="RST_N:GND")
+        # Excess duplicate passive on preserved net pair must also trigger reference_passive_mismatch
+        cur_excess = self.data("cur_excess.enet", {
+            "parts": {
+                "C1": {"Value": "1uF"},
+                "C2": {"Value": "100nF"},
+                "C3": {"Value": "10uF"},
+                "C4": {"Value": "0.1uF"},
+                "R1": {"Value": "100k"},
+            },
+            "nets": {
+                "VDD": ["U1.1", "C1.1", "C2.1", "C3.1", "C4.1"],
+                "RST_N": ["U1.2", "R1.1"],
+                "GND": ["U1.4", "C1.2", "C2.2", "C3.2", "C4.2", "R1.2"],
+            },
+        })
+        res_ex = self.cli("check-netlist", False, netlist=cur_excess, reference_netlist=ref_net)
+        self.assertEqual([r[1] for r in res_ex["issues"]], [["GND", "VDD"]])
 
     def test_pre_autoroute_and_unpoured_copper(self):
         base = {
@@ -421,9 +438,13 @@ class Checks(unittest.TestCase):
         blk_json = json.loads(run_blk.stdout)
         self.assertEqual((run_blk.returncode, blk_json["ok"]), (1, False), blk_json)
         self.assertIn(["pour_before_autoroute", 1, "GND"], blk_json["constraint_issues"])
-        # Post-route: unpoured shell blocked until filled loop exists
+        # Post-route: unpoured shell or empty/degenerate fill loops blocked until valid filled polygon exists
         unpoured = self.cli("check-copper", False, board=early_path)
         self.assertIn(["unpoured_copper_region", "p_top", 1, "GND"], unpoured["constraint_issues"])
+        for bad_loops in ([], [[0, 0, "L", 10, 0]], [[0, 0, "L", 10, 0, 20, 0]]):
+            empty_fill = dict(early_pour, fills=[{"layer": 1, "net": "GND", "filled": True, "loops": bad_loops}])
+            bad_res = self.cli("check-copper", False, board=self.data("empty_fill.json", empty_fill))
+            self.assertIn(["unpoured_copper_region", "p_top", 1, "GND"], bad_res["constraint_issues"])
         poured = dict(early_pour, fills=[{"layer": 1, "net": "GND", "filled": True, "loops": [["R", -10, 40, 50, 50, 0]]}])
         self.cli("check-copper", True, board=self.data("poured.json", poured))
 
@@ -565,6 +586,11 @@ class Checks(unittest.TestCase):
         self.assertEqual(board["origin"],{"x":3,"y":4})
         self.cli("check-placement",current=self.data("export",board))
         self.cli("check-copper",board=self.data("export",board))
+        # Physical copper layer order error (Bottom layerId:2 having lower zIndex than Top layerId:1) must throw
+        bad_mock = mock.replace("{kind:'copper',layerId:2,zIndex:9000}", "{kind:'copper',layerId:2,zIndex:999}")
+        bad_run = subprocess.run(["node","-e",bad_mock,str(script)], capture_output=True, text=True)
+        self.assertNotEqual(bad_run.returncode, 0)
+        self.assertIn("Invalid stackup order or copper IDs", bad_run.stderr)
 
     def test_quantized_endpoints_via_and_thermal_spokes(self):
         req=dict(id="A",net="A",layer=1,end_layer=2,plane_layer=3,plane_net="G",
@@ -767,6 +793,15 @@ class Checks(unittest.TestCase):
         castellated = dict(pad_pos,y_mm=0)
         self.cli("check-placement",True,current=self.data("edge_outline",
                  {"components":{"U1":{}},"outline":neg_outline,"pads":[castellated],"vias":[]}))
+        # Wide horizontal pad (2.0 x 0.2 mm, rot=0) at y=+0.60 mm (nearest edge +0.50 mm outside y<=0) must fail
+        wide_off = dict(ref="U1",number="2",x_mm=2.54,y_mm=0.60,width_mm=2.0,height_mm=0.2,rotation=0,net="SIG")
+        res_wide = self.cli("check-placement",False,current=self.data("wide_off",
+                            {"components":{"U1":{}},"outline":neg_outline,"pads":[wide_off],"vias":[]}))
+        self.assertEqual(res_wide["issues"],[["pad_outside_outline","U1","2"]])
+        # Rotating that same 2.0 x 0.2 mm pad by 90 deg makes it span y=[-0.40, +1.60] mm across y=0 -> passes
+        wide_rot = dict(wide_off,rotation=90)
+        self.cli("check-placement",True,current=self.data("wide_rot",
+                 {"components":{"U1":{}},"outline":neg_outline,"pads":[wide_rot],"vias":[]}))
 
     def test_autorouter_case_and_width_quantization(self):
         constraints = dict(expected_stackup=[1,2],allowed_copper_layers=[1,2],
@@ -817,6 +852,11 @@ class Checks(unittest.TestCase):
             verify.validate_entry(dict(base, quote=valid_quote), locks)
         for refusal_quote in (
             "不要修复 U1",
+            "请不要修复 U1",
+            "我不同意修复 U1",
+            "先不要修改 U1",
+            "请取消",
+            "先停止",
             "不同意修改叠层",
             "禁止开工",
             "取消返修",

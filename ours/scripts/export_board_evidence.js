@@ -23,7 +23,11 @@ return await (async () => {
     layers.sort((a,b)=>a.zIndex-b.zIndex);
     const copper = layers.filter(l=>l.kind==="copper");
     const ids = copper.map(l=>l.layerId);
-    if (!ids.length || !ids.every(id=>Number.isInteger(id) && id>0) || new Set(ids).size!==ids.length
+    const validPhysicalOrder = ids.length === 1
+      ? [1,2].includes(ids[0])
+      : ids.length >= 2 && ids[0] === 1 && ids.at(-1) === 2
+        && ids.slice(1,-1).every((id,i,inner)=>Number.isInteger(id) && id>=15 && id<=44 && (i===0 || id>inner[i-1]));
+    if (!validPhysicalOrder || new Set(ids).size!==ids.length
         || new Set(copper.map(l=>l.zIndex)).size!==copper.length) throw Error("Invalid stackup order or copper IDs");
     evidence.stackup = {total_thickness:positive(raw.totalThickness),unit:raw.unit,layers};
     evidence.copper_layers = ids;

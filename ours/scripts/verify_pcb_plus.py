@@ -88,12 +88,15 @@ STAGE_START_QUOTES = {
     "8": {"确认布线规划单，可以开始：布线", "确认四段式布线规划单，可以开始：布线"},
     "9": {"可以开始：投板资料", "确认当前 PCB，可以开始：投板资料"},
 }
+_PROTECTED_SCOPE = r"(?:其余|其他|其它|无关|整图|整板|已锁|已通|板框|位姿)"
 REFUSAL = (
     r"^(?:不|否|勿|拒|禁|退)(?:[，。、\s]|$)"
-    r"|(?:^|[，。；、\s])(?:不同意|不批准|不放行|不授权|不许|不准|不可(?:以)?|不能|不要(?:返修|修复|修改|改动|执行|继续|开工))"
+    r"|不同意|不批准|不放行|不授权|不许|不准|不可(?:以)?|不能(?:返修|修复|修改|改动|执行|继续|开工)"
+    r"|不要(?:返修|修复|执行|继续|开工)|(?:不要|禁止|切勿)[修改动删除写布铺]+(?![修改动删除写布铺]|" + _PROTECTED_SCOPE + r")"
     r"|未批准|未同意|未授权|未确认|未放行|暂不|暂勿|暂缓|延缓"
     r"|拒绝|否决|退回重议|严禁开工|禁止(?:返修|修复|开工)|切勿(?:返修|修复|开工)"
-    r"|(?:^|[，。；、\s])(?:取消(?:返修|修复|本轮|本次)?|停止(?:返修|修复|作业|执行)?)(?:[，。；、\s]|$)"
+    r"|取消(?:返修|修复|修改|本次|本轮|操作|授权)|停止(?:返修|修复|修改|作业|执行|操作)"
+    r"|(?:^|[，。；、\s])(?:请|先|暂时|立即)?(?:取消|停止)(?:[，。；、\s]|$)"
     r"|待定|延后|确认收到|仅收到|^收到(?:[，。、\s]|$)|稍后|待议|再议|再看|考虑|观望"
 )
 
@@ -1089,14 +1092,15 @@ def netlist(a):
         waived_diffs = parse_net_pairs(getattr(a, "allow_reference_diff", None), "invalid reference diff pair")
         ref_grouped = passive_pair_counts(ref_parts, ref_owners)
         cur_grouped = passive_pair_counts(parts, owners)
-        active_nets = set(nets)
-        for pair in sorted(ref_grouped, key=lambda s: sorted(s)):
-            if not (pair <= active_nets) or pair in waived_diffs:
+        common_nets = set(ref_nets) & set(nets)
+        fmt = lambda cnt: [f"{k}:{v}x{n}" for (k, v), n in sorted(cnt.items())]
+        for pair in sorted(set(ref_grouped) | set(cur_grouped), key=lambda s: sorted(s)):
+            if not (pair <= common_nets) or pair in waived_diffs:
                 continue
-            missing = ref_grouped[pair] - cur_grouped.get(pair, Counter())
-            if missing:
-                fmt = lambda cnt: [f"{k}:{v}x{n}" for (k, v), n in sorted(cnt.items())]
-                issues.append(["reference_passive_mismatch", sorted(pair), fmt(missing), fmt(cur_grouped.get(pair, Counter()))])
+            ref_cnt = ref_grouped.get(pair, Counter())
+            cur_cnt = cur_grouped.get(pair, Counter())
+            if ref_cnt != cur_cnt:
+                issues.append(["reference_passive_mismatch", sorted(pair), fmt(ref_cnt), fmt(cur_cnt)])
     return {"ok": not issues, "issues": issues, "bridged_domains": groups}
 
 
@@ -1152,6 +1156,45 @@ def pad_overlap(pad,x_mm,y_mm,radius):
         return math.hypot(max(abs(u)-w/2,0),max(abs(v)-h/2,0))<=radius
 
 
+def pad_touches_outline(pad, outline_mm, tol_mm=0.5*0.0254):
+    cx, cy = finite(pad["x_mm"]), finite(pad["y_mm"])
+    pad_overlap(pad, cx, cy, 0)
+    if interior((cx, cy), [outline_mm]) or any(pad_overlap(pad, vx, vy, tol_mm) for vx, vy in outline_mm):
+        return True
+    shape = pad.get("shape", "rect").lower()
+    if shape in ("circle", "round"):
+        r = finite(pad.get("diameter_mm", pad.get("width_mm"))) / 2
+        return any(not clear_of_circle(a, b, (cx, cy), r + tol_mm) for a, b in edges(outline_mm) if a != b)
+    w, h = finite(pad["width_mm"]) / 2, finite(pad["height_mm"]) / 2
+    theta = math.radians(finite(pad.get("rotation", 0)))
+    cos_t, sin_t = math.cos(theta), math.sin(theta)
+    corners = [(cx + u*cos_t - v*sin_t, cy + u*sin_t + v*cos_t) for u, v in ((-w,-h),(w,-h),(w,h),(-w,h))]
+    if any(interior(pt, [outline_mm]) for pt in corners):
+        return True
+    return any(
+        intersects(p1, p2, a, b)
+        or not clear_of_circle(a, b, p1, tol_mm)
+        or not clear_of_circle(p1, p2, a, tol_mm)
+        for p1, p2 in edges(corners)
+        for a, b in edges(outline_mm)
+        if a != b and p1 != p2
+    )
+
+
+def valid_fill_geometry(fill):
+    if fill.get("filled") is not True or fill.get("unit_mil", 1) not in (1, 10):
+        return False
+    loops = fill.get("loops")
+    if not isinstance(loops, list) or not loops:
+        return False
+    outer = loops[0]
+    if not isinstance(outer, list) or not outer:
+        return False
+    try:
+        pts = ring(outer) if outer[0] == "R" else polygon_path(outer)[0]
+    except ValueError:
+        return False
+    return abs(sum(a[0]*b[1] - b[0]*a[1] for a, b in edges(pts))) > 1e-9
 def layer_ids(value, name):
     require(isinstance(value,list) and value and all(type(v) is int and v>0 for v in value)
             and len(set(value))==len(value), "invalid "+name)
@@ -1224,12 +1267,9 @@ def placement(a):
         if len(outline_pts)>=2 and outline_pts[0]==outline_pts[-1]:
             outline_pts.pop()
         require(len(set(outline_pts))>=3, "invalid outline")
+        outline_mm = [(x*0.0254, y*0.0254) for x, y in outline_pts]
         for pad in pads:
-            px, py = finite(pad["x_mm"])/0.0254, finite(pad["y_mm"])/0.0254
-            half_mil = max(finite(pad.get("diameter_mm", pad.get("width_mm", 0))),
-                           finite(pad.get("height_mm", 0))) / 0.0508 + 0.5
-            if not interior((px, py), [outline_pts]) and all(
-                    clear_of_circle(c, d, (px, py), half_mil) for c, d in edges(outline_pts) if c != d):
+            if not pad_touches_outline(pad, outline_mm):
                 issues.append(["pad_outside_outline", pad.get("ref"), pad.get("number")])
     require(isinstance(board["vias"],list),"vias must be a list")
     require(not board["vias"] or pads, "missing_pads_for_via_check")
@@ -1282,7 +1322,7 @@ def copper(a):
         paths = []
     else:
         for p in pours:
-            if not any(f.get("layer")==p.get("layer") and same_pcb_net(f.get("net"), p.get("net")) and f.get("filled") for f in fills):
+            if not any(f.get("layer")==p.get("layer") and same_pcb_net(f.get("net"), p.get("net")) and valid_fill_geometry(f) for f in fills):
                 constraint_issues.append(["unpoured_copper_region", p.get("id"), p.get("layer"), p.get("net")])
         paths = inspect(requests, board["lines"], fills, vias)
     angles_found, cutout_issues = [], []
