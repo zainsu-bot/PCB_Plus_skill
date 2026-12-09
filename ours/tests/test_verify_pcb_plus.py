@@ -869,11 +869,21 @@ class Checks(unittest.TestCase):
             ("批准局部返修：U1 焊盘与 R2 阻值", ["U1", "R2"]),
             ("把 U1 和 R2 的偏位焊盘微调对齐", ["U1", "R2"]),
             ("把 U2 调整到 U1 右侧", ["U2"]),
+            ("把 U2 调整到板框中心", ["U2"]),
+            ("把 3V3 调整到距板框 2mm 处", ["3V3"]),
+            ("把 U2 放在板框中心", ["U2"]),
             ("调整 U2 到 U1 右侧", ["U2"]),
             ("调整 U1 与 U2 的位置", ["U1", "U2"]),
         ):
             verify.validate_entry(dict(base, targets=targets, quote=valid_quote), locks)
         for refusal_quote, targets in (
+            ("把 U2 调整到板框中心", ["U2", "outline"]),
+            ("把 3V3 调整到距板框 2mm 处", ["3V3", "outline"]),
+            ("把 U2 放在板框中心", ["U2", "outline"]),
+            ("调整 U2 到板框中心", ["U2", "outline"]),
+            ("以板框为基准调整 U2", ["U2", "outline"]),
+            ("把 U2 按板框中心调整", ["U2", "outline"]),
+            ("调整板框边缘的 U2", ["U2", "outline"]),
             ("把 U2 调整到 U1 右侧", ["U1", "U2"]),
             ("把 U2 调整到 U1 右侧", ["U1"]),
             ("调整 U2 到 U1 右侧", ["U1", "U2"]),
