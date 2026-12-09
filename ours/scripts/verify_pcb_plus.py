@@ -93,12 +93,16 @@ HARD_REFUSAL = re.compile(
     r"|未批准|未同意|未授权|未确认|未放行|暂不|暂勿|暂缓|延缓"
     r"|拒绝|否决|退回重议|严禁开工|[？?]|是否|(?:吗|呢)(?:[，。；、\s]|$)"
     r"|如果|假如|假设|或许|也许|可能"
+    r"|已完成|已经|完毕|已被|^已对|刚(?:刚)?|(?:返修|修复|修改|调整|删除|更新|补连|重灌)(?:完成|了)|了$"
     r"|待定|延后|稍后|待议|再议|再看|考虑|观望"
     r"|确认收到|仅收到|^收到(?:[，。、\s]|$)|^(?:不|否|勿|别|莫|拒|禁|退)(?:[，。、\s]|$)"
 )
 PROTECTED_SCOPE = re.compile(r"其余|其他|其它|无关|整图|整板|全板|已锁|已通|板框|位姿|回滚|覆盖")
 NOUN_COMPOUNDS = re.compile(r"(?:返修|修复|修改|变更|检查|审查)(?:记录|日志|报告|历史|清单|说明|单|台账|结果|意见|建议)")
 READONLY_VERB = re.compile(r"^(?:请|先|仅|只)?\s*(?:阅读|查看|查阅|浏览|检查|核查|核对|汇报|报告|说明|解释|讨论|评估|分析|统计|观察)")
+PURPOSE_TAIL = re.compile(r"(?:以(?:免|防|避|便|作)|使(?:其|之)?|从而|避免|避开|远离|靠近|紧邻|参考|对照|对齐|相对于).*$")
+LANDMARK_MOD = re.compile(r"[A-Za-z0-9_.-]+\s*(?:旁边|附近|周围|左侧|右侧|上方|下方|背面|腹底|外围)的\s*")
+PREP_PHRASE = re.compile(r"(?:按(?:照)?|以|依(?:据)?|参(?:考|照)|对(?:照|齐)|相(?:对|比)于?|距(?:离)?|靠近|远离|绕开|避开)\s*[A-Za-z0-9_.-]+(?:[^，。；,;]*?(?:基准|参考|位置|方向|中心|间距))?")
 REPAIR_ACTION = re.compile(
     r"(修复|返修|修改|调整|重排|重建|重绘|重灌|重绑|重跑|补连|补齐|补画|删除|移除|清除|清理|解锁|切换|切回|配置|升级|回退到|更新|倒角|修尾|替换|更换|微调|修)"
 )
@@ -150,20 +154,39 @@ def valid_repair_quote(quote, targets):
             if any(token_in_text(t, clause) for t in target_tokens):
                 return False
             continue
-        if READONLY_VERB.search(clause) or re.match(r"^(?:我|现)?已(?:经)?(?:完成)?(?:修复|返修|修改|调整|删除|更新)", clause):
+        if READONLY_VERB.search(clause) or re.match(r"^(?:我|现)?已(?:修复|返修|修改|调整|删除|更新|重排|重建|重绘|重灌|补连)", clause):
             return False
         scrubbed = re.sub(r"回退到|未(?:通|连|灌)|取消(?:提前|旧|残留)", "", clause)
         if re.search(r"不|勿|别|莫|甭|禁|拒|否|未|暂|缓|退|取消|停止", scrubbed):
             return False
         action_text = NOUN_COMPOUNDS.sub("", clause)
-        action_text = re.sub(r"(?:参考|对照|比对|参照)\s*[A-Za-z0-9_.-]+", "", action_text)
-        m = REPAIR_ACTION.search(action_text)
-        if not m or len((action_text[:m.start()] + action_text[m.end():]).strip()) < 1:
+        ba = re.match(r"^(?:请|仅|只)?\s*(?:把|将)\s*(.+)$", action_text)
+        if ba:
+            inner = PREP_PHRASE.sub(" ", ba.group(1))
+            m = REPAIR_ACTION.search(inner)
+            if not m or not inner[:m.start()].strip():
+                return False
+            obj_span = inner[:m.start()] + " " + PURPOSE_TAIL.sub("", inner[m.end():])
+        else:
+            m = REPAIR_ACTION.search(action_text)
+            if not m:
+                return False
+            obj_span = PURPOSE_TAIL.sub("", action_text[m.end():])
+        obj_span = LANDMARK_MOD.sub("", PREP_PHRASE.sub(" ", obj_span)).strip()
+        if not obj_span:
             return False
-        affirmative_clauses.append(action_text)
-    return bool(affirmative_clauses) and all(
-        any(token_in_text(t, ac) for ac in affirmative_clauses) for t in target_tokens
-    )
+        affirmative_clauses.append(obj_span)
+    if not affirmative_clauses:
+        return False
+    if not all(any(token_in_text(t, ac) for ac in affirmative_clauses) for t in target_tokens):
+        return False
+    refdes_pat = re.compile(r"(?<![A-Za-z0-9_.])(?:IC|LED|CON|CN|SW|TP|FB|[URCLDQJYXFK])\d+(?:\.\d+)?(?![A-Za-z0-9_.])")
+    declared_upper = {t.upper() for t in target_tokens}
+    for ac in affirmative_clauses:
+        for m_ref in refdes_pat.finditer(ac):
+            if m_ref.group(0).upper() not in declared_upper:
+                return False
+    return True
 
 
 def validate_entry(entry, locks):
