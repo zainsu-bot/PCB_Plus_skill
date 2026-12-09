@@ -438,13 +438,26 @@ class Checks(unittest.TestCase):
         blk_json = json.loads(run_blk.stdout)
         self.assertEqual((run_blk.returncode, blk_json["ok"]), (1, False), blk_json)
         self.assertIn(["pour_before_autoroute", 1, "GND"], blk_json["constraint_issues"])
-        # Post-route: unpoured shell or empty/degenerate fill loops blocked until valid filled polygon exists
+        # Post-route: unpoured shell or empty/open/degenerate fill loops blocked until valid closed polygon exists
         unpoured = self.cli("check-copper", False, board=early_path)
         self.assertIn(["unpoured_copper_region", "p_top", 1, "GND"], unpoured["constraint_issues"])
-        for bad_loops in ([], [[0, 0, "L", 10, 0]], [[0, 0, "L", 10, 0, 20, 0]]):
+        for bad_loops in ([], [[0, 0, "L", 10, 0]], [[0, 0, "L", 10, 0, 20, 0, 0, 0]], [[0, 0, "L", 10, 0, "L", 10, 10]]):
             empty_fill = dict(early_pour, fills=[{"layer": 1, "net": "GND", "filled": True, "loops": bad_loops}])
             bad_res = self.cli("check-copper", False, board=self.data("empty_fill.json", empty_fill))
             self.assertIn(["unpoured_copper_region", "p_top", 1, "GND"], bad_res["constraint_issues"])
+        closed_l = dict(early_pour, fills=[{"pour_id": "p_top", "layer": 1, "net": "GND", "filled": True,
+                                            "loops": [[0, 0, "L", 10, 0, "L", 10, 10, "L", 0, 0]]}])
+        self.cli("check-copper", True, board=self.data("closed_l.json", closed_l))
+        # Multi-pour same layer & net: A filled, B empty -> B specifically reported; A & B both filled -> passes
+        two_pours = dict(base, pours=[{"id": "A", "layer": 1, "net": "GND"}, {"id": "B", "layer": 1, "net": "GND"}])
+        only_a = dict(two_pours, fills=[{"pour_id": "A", "layer": 1, "net": "GND", "filled": True, "loops": [["R", -10, 40, 50, 50, 0]]}])
+        res_b = self.cli("check-copper", False, board=self.data("only_a.json", only_a))
+        self.assertEqual(res_b["constraint_issues"], [["unpoured_copper_region", "B", 1, "GND"]])
+        both_ab = dict(two_pours, fills=[
+            {"pour_id": "A", "layer": 1, "net": "GND", "filled": True, "loops": [["R", -10, 40, 50, 50, 0]]},
+            {"pour_id": "B", "layer": 1, "net": "GND", "filled": True, "loops": [[60, 0, "L", 80, 0, 80, 20, 60, 20, 60, 0]]},
+        ])
+        self.cli("check-copper", True, board=self.data("both_ab.json", both_ab))
         poured = dict(early_pour, fills=[{"layer": 1, "net": "GND", "filled": True, "loops": [["R", -10, 40, 50, 50, 0]]}])
         self.cli("check-copper", True, board=self.data("poured.json", poured))
 
@@ -571,10 +584,13 @@ class Checks(unittest.TestCase):
           pcb_PrimitiveComponent:{...api(c),getAllPinsByPrimitiveId:()=>[p]},pcb_PrimitivePad:api(p),
           pcb_PrimitiveVia:api(object({X:50,Y:0,Net:'GND',Diameter:10,HoleDiameter:4,ViaType:0})),
           pcb_PrimitivePolyline:api(poly),pcb_PrimitiveArc:api(),pcb_PrimitiveLine:api(),
-          pcb_PrimitivePour:api(),pcb_PrimitivePoured:api()};
+          pcb_PrimitivePour:api(object({PrimitiveId:'pour_1',Net:'GND',Layer:2})),
+          pcb_PrimitivePoured:api(object({PourPrimitiveId:'pour_1',Layer:2,
+            PourFills:[{fill:true,path:{getSourceStrictComplex:()=>[[0,0,'L',10,0,10,10,0,10,0,0]]}}]}))};
         new AsyncFunction('eda',fs.readFileSync(process.argv[1],'utf8'))(eda).then(v=>console.log(JSON.stringify(v)));
         """
         board=json.loads(subprocess.check_output(["node","-e",mock,str(script)]))
+        self.assertEqual(board["fills"][0]["pour_id"],"pour_1")
         self.assertEqual(board["copper_layers"],[1,15,16,2])
         self.assertEqual(board["outline"],[[0,100],[200,100],[200,-100],[0,-100],[0,100]])
         self.assertEqual(board["stackup"]["total_thickness"],1.6)
@@ -848,12 +864,18 @@ class Checks(unittest.TestCase):
             "因无头SDK物理叠层接口不支持4层zIndex去重，切回2层标准叠层并读回零铜基线。",
             "回退到双层板框基线并补连2条未通网，不要动其余28条已通信号，禁止删改板框。",
             "删除取消提前铺设的旧铜皮并重跑检查。",
+            "修复 U1 焊盘出口，禁止删改板框。",
         ):
-            verify.validate_entry(dict(base, quote=valid_quote), locks)
+            verify.validate_entry(dict(base, targets=["U1"], quote=valid_quote), locks)
         for refusal_quote in (
             "不要修复 U1",
             "请不要修复 U1",
             "我不同意修复 U1",
+            "本次不允许返修 U1",
+            "不要对 U1 进行任何修改",
+            "禁止删改板框",
+            "修复 U1 焊盘出口，禁止修改 U1",
+            "别改 U1",
             "先不要修改 U1",
             "请取消",
             "先停止",
@@ -863,10 +885,12 @@ class Checks(unittest.TestCase):
             "停止执行",
             "暂缓处理",
             "确认收到报告",
+            "是否修复 U1",
+            "需要修改 U1 吗",
             "不，先等等",
         ):
             with self.assertRaisesRegex(ValueError, "invalid repair quote or stage"):
-                verify.validate_entry(dict(base, quote=refusal_quote), locks)
+                verify.validate_entry(dict(base, targets=["U1"], quote=refusal_quote), locks)
 
     def test_fab(self):
         spec={"stackup":[1,2],"components":{"J1":{"bom_exclude":True},

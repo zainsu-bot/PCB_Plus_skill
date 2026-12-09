@@ -88,17 +88,54 @@ STAGE_START_QUOTES = {
     "8": {"确认布线规划单，可以开始：布线", "确认四段式布线规划单，可以开始：布线"},
     "9": {"可以开始：投板资料", "确认当前 PCB，可以开始：投板资料"},
 }
-_PROTECTED_SCOPE = r"(?:其余|其他|其它|无关|整图|整板|已锁|已通|板框|位姿)"
-REFUSAL = (
-    r"^(?:不|否|勿|拒|禁|退)(?:[，。、\s]|$)"
-    r"|不同意|不批准|不放行|不授权|不许|不准|不可(?:以)?|不能(?:返修|修复|修改|改动|执行|继续|开工)"
-    r"|不要(?:返修|修复|执行|继续|开工)|(?:不要|禁止|切勿)[修改动删除写布铺]+(?![修改动删除写布铺]|" + _PROTECTED_SCOPE + r")"
+HARD_REFUSAL = re.compile(
+    r"不同意|不批准|不放行|不授权|不允许|不许|不准|不可(?:以)?|不能|不予"
     r"|未批准|未同意|未授权|未确认|未放行|暂不|暂勿|暂缓|延缓"
-    r"|拒绝|否决|退回重议|严禁开工|禁止(?:返修|修复|开工)|切勿(?:返修|修复|开工)"
-    r"|取消(?:返修|修复|修改|本次|本轮|操作|授权)|停止(?:返修|修复|修改|作业|执行|操作)"
-    r"|(?:^|[，。；、\s])(?:请|先|暂时|立即)?(?:取消|停止)(?:[，。；、\s]|$)"
-    r"|待定|延后|确认收到|仅收到|^收到(?:[，。、\s]|$)|稍后|待议|再议|再看|考虑|观望"
+    r"|拒绝|否决|退回重议|严禁开工|[？?]|是否|(?:吗|呢)(?:[，。；、\s]|$)"
+    r"|待定|延后|稍后|待议|再议|再看|考虑|观望"
+    r"|确认收到|仅收到|^收到(?:[，。、\s]|$)|^(?:不|否|勿|别|莫|拒|禁|退)(?:[，。、\s]|$)"
 )
+PROTECTED_SCOPE = re.compile(r"其余|其他|其它|无关|整图|整板|全板|已锁|已通|板框|位姿|回滚|覆盖")
+REPAIR_ACTION = re.compile(
+    r"(修复|返修|修改|调整|重排|重建|重绘|重灌|重绑|重跑|补连|补齐|补画|删除|移除|清除|清理|解锁|切换|切回|配置|升级|回退到|更新|倒角|修尾|替换|更换|微调|修)"
+)
+
+
+def valid_repair_quote(quote, targets):
+    body = UI_PREFIX.sub("", quote, count=1).strip()
+    if not body or HARD_REFUSAL.search(body):
+        return False
+    target_tokens = [t.strip() for t in targets if isinstance(t, str) and t.strip()]
+    clauses = [c.strip() for c in re.split(r"[，。；,;]", body) if c.strip()]
+    if not clauses:
+        return False
+    affirmative = 0
+    for raw_clause in clauses:
+        clause = re.sub(r"^(?:批准|同意|确认|授权)(?:局部)?(?:返修|修复)?[：:\s]*", "", raw_clause).strip()
+        if not clause:
+            continue
+        if re.match(r"^(?:因|由于)", clause) and not re.search(r"不要|禁止|切勿|不得|勿|别|莫|取消|停止", clause):
+            if re.search(r"不支持|未实现|未收敛|未通|未连|未灌", clause):
+                continue
+            return False
+        if re.match(r"^(?:保留|维持)", clause) and not re.search(r"不|勿|别|莫|禁|拒|否|未|暂|缓|取消|停止", clause):
+            continue
+        if re.search(r"^(?:但|且|并|同时|另外|此外|请|务必|注意|切记)*\s*(?:不要|禁止|切勿|不得|勿|严禁|别)", clause):
+            if not PROTECTED_SCOPE.search(clause):
+                return False
+            if any(re.search(rf"(?<![A-Za-z0-9_]){re.escape(t)}(?![A-Za-z0-9_])", clause, re.I)
+                   if re.fullmatch(r"[A-Za-z0-9_.-]+", t) else (t in clause)
+                   for t in target_tokens):
+                return False
+            continue
+        scrubbed = re.sub(r"回退到|未(?:通|连|灌)|取消(?:提前|旧|残留)", "", clause)
+        if re.search(r"不|勿|别|莫|甭|禁|拒|否|未|暂|缓|退|取消|停止", scrubbed):
+            return False
+        m = REPAIR_ACTION.search(clause)
+        if not m or len((clause[:m.start()] + clause[m.end():]).strip()) < 2:
+            return False
+        affirmative += 1
+    return affirmative >= 1
 
 
 def validate_entry(entry, locks):
@@ -128,11 +165,12 @@ def validate_entry(entry, locks):
     if kind=="start":
         require(clean and UI_PREFIX.sub("",quote,count=1) in STAGE_START_QUOTES[stage], "invalid start quote")
     else:
-        require(kind=="repair" and stage in REPAIR_STAGES and clean and not re.search(REFUSAL,quote)
+        require(kind=="repair" and stage in REPAIR_STAGES and clean
                 and not any(v[1] in quote for v in STEPS.values()), "invalid repair quote or stage")
         targets = entry["targets"]
         require(isinstance(targets,list) and targets and all(isinstance(t,str) and t.strip() for t in targets),
                 "missing repair targets")
+        require(valid_repair_quote(quote, targets), "invalid repair quote or stage")
     return project.resolve(), at, hashes
 
 
@@ -1191,9 +1229,21 @@ def valid_fill_geometry(fill):
     if not isinstance(outer, list) or not outer:
         return False
     try:
-        pts = ring(outer) if outer[0] == "R" else polygon_path(outer)[0]
+        if outer[0] == "R":
+            pts = ring(outer)
+            curves = []
+        else:
+            if len(outer) < 6 or not all(type(v) in (int, float) for v in (*outer[:2], *outer[-2:])):
+                return False
+            if math.hypot(outer[0] - outer[-2], outer[1] - outer[-1]) > 1e-6:
+                return False
+            pts, curves = polygon_path(outer)
+            if len(pts) < 3 and not curves:
+                return False
     except ValueError:
         return False
+    if outer[0] != "R" and len(pts) == 2:
+        return any(abs(sum(a[0]*b[1] - b[0]*a[1] for a, b in edges(box))) > 1e-9 for box in curves)
     return abs(sum(a[0]*b[1] - b[0]*a[1] for a, b in edges(pts))) > 1e-9
 def layer_ids(value, name):
     require(isinstance(value,list) and value and all(type(v) is int and v>0 for v in value)
@@ -1321,9 +1371,27 @@ def copper(a):
                 constraint_issues.append(["pour_before_autoroute", item.get("layer"), item.get("net")])
         paths = []
     else:
+        pour_ids = set()
+        pour_groups = Counter((p.get("layer"), norm_pcb_net(p.get("net"))) for p in pours)
         for p in pours:
-            if not any(f.get("layer")==p.get("layer") and same_pcb_net(f.get("net"), p.get("net")) and valid_fill_geometry(f) for f in fills):
-                constraint_issues.append(["unpoured_copper_region", p.get("id"), p.get("layer"), p.get("net")])
+            pid = p.get("id")
+            require(isinstance(pid, str) and pid.strip() and pid not in pour_ids, "invalid or duplicate pour id")
+            pour_ids.add(pid)
+        for f in fills:
+            if "pour_id" in f and f["pour_id"] is not None:
+                require(isinstance(f["pour_id"], str) and f["pour_id"].strip(), "invalid fill pour_id")
+                require(not pour_ids or f["pour_id"] in pour_ids, "unknown fill pour_id")
+        for p in pours:
+            pid = p["id"]
+            grp = (p.get("layer"), norm_pcb_net(p.get("net")))
+            if not any(
+                f.get("layer") == p.get("layer")
+                and same_pcb_net(f.get("net"), p.get("net"))
+                and valid_fill_geometry(f)
+                and (f.get("pour_id") == pid if (f.get("pour_id") is not None or pour_groups[grp] > 1) else True)
+                for f in fills
+            ):
+                constraint_issues.append(["unpoured_copper_region", pid, p.get("layer"), p.get("net")])
         paths = inspect(requests, board["lines"], fills, vias)
     angles_found, cutout_issues = [], []
     joints = defaultdict(list)

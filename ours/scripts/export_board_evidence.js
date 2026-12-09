@@ -124,7 +124,7 @@ return await (async () => {
   for (const p of await eda.pcb_PrimitivePoured.getAll()) {
     const pour=pours.find(v=>v.id===p.getState_PourPrimitiveId());
     if (!pour) throw Error("Missing pour owner");
-    for (const f of p.getState_PourFills()) fills.push({layer:p.getState_Layer(),net:pour.net,
+    for (const f of p.getState_PourFills()) fills.push({pour_id:pour.id,layer:p.getState_Layer(),net:pour.net,
       filled:f.fill,unit_mil:10,loops:f.path.getSourceStrictComplex()});
   }
   if ((await eda.dmt_Pcb.getCurrentPcbInfo())?.uuid!==pcb.uuid) throw Error("Active PCB changed");
