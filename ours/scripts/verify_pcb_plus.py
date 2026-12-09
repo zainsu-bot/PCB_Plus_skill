@@ -100,7 +100,10 @@ HARD_REFUSAL = re.compile(
 PROTECTED_SCOPE = re.compile(r"其余|其他|其它|无关|整图|整板|全板|已锁|已通|板框|位姿|回滚|覆盖")
 NOUN_COMPOUNDS = re.compile(r"(?:返修|修复|修改|变更|检查|审查)(?:记录|日志|报告|历史|清单|说明|单|台账|结果|意见|建议)")
 READONLY_VERB = re.compile(r"^(?:请|先|仅|只)?\s*(?:阅读|查看|查阅|浏览|检查|核查|核对|汇报|报告|说明|解释|讨论|评估|分析|统计|观察)")
-PURPOSE_TAIL = re.compile(r"(?:以(?:免|防|避|便|作)|使(?:其|之)?|从而|避免|避开|远离|靠近|紧邻|参考|对照|对齐|相对于).*$")
+PURPOSE_TAIL = re.compile(
+    r"(?:(?:到|至|往|向|距|离)\s*[A-Za-z0-9_.-]+|以(?:免|防|避|便|作)|使(?:其|之)?|从而|避免|避开|远离|靠近|紧邻|参考|对照|对齐|相对于).*$"
+)
+REFDES_TOKEN = re.compile(r"(?<![A-Za-z0-9_.])(?:IC|LED|CON|CN|SW|TP|FB|[URCLDQJYXFK])\d+(?:\.\d+)?(?![A-Za-z0-9_.])")
 LANDMARK_MOD = re.compile(r"[A-Za-z0-9_.-]+\s*(?:旁边|附近|周围|左侧|右侧|上方|下方|背面|腹底|外围)的\s*")
 PREP_PHRASE = re.compile(r"(?:按(?:照)?|以|依(?:据)?|参(?:考|照)|对(?:照|齐)|相(?:对|比)于?|距(?:离)?|靠近|远离|绕开|避开)\s*[A-Za-z0-9_.-]+(?:[^，。；,;]*?(?:基准|参考|位置|方向|中心|间距))?")
 REPAIR_ACTION = re.compile(
@@ -166,7 +169,8 @@ def valid_repair_quote(quote, targets):
             m = REPAIR_ACTION.search(inner)
             if not m or not inner[:m.start()].strip():
                 return False
-            obj_span = inner[:m.start()] + " " + PURPOSE_TAIL.sub("", inner[m.end():])
+            tail_domain = REFDES_TOKEN.sub(" ", PURPOSE_TAIL.sub("", inner[m.end():]))
+            obj_span = inner[:m.start()] + " " + tail_domain
         else:
             m = REPAIR_ACTION.search(action_text)
             if not m:
@@ -180,10 +184,9 @@ def valid_repair_quote(quote, targets):
         return False
     if not all(any(token_in_text(t, ac) for ac in affirmative_clauses) for t in target_tokens):
         return False
-    refdes_pat = re.compile(r"(?<![A-Za-z0-9_.])(?:IC|LED|CON|CN|SW|TP|FB|[URCLDQJYXFK])\d+(?:\.\d+)?(?![A-Za-z0-9_.])")
     declared_upper = {t.upper() for t in target_tokens}
     for ac in affirmative_clauses:
-        for m_ref in refdes_pat.finditer(ac):
+        for m_ref in REFDES_TOKEN.finditer(ac):
             if m_ref.group(0).upper() not in declared_upper:
                 return False
     return True
