@@ -858,39 +858,52 @@ class Checks(unittest.TestCase):
     def test_repair_quote_technical_negations(self):
         locks = {"api": "a"*40}
         base = dict(workflow="7step-v2",stage="6",kind="repair",project=str((self.root/"b.eprj3").resolve()),
-                    input="project-sha256:"+"b"*64,at="2026-12-07T10:00:00Z",official=locks,targets=["stackup"])
-        for valid_quote in (
-            "修第4步原理图ERC，保留现有图，不要整图回滚。",
-            "因无头SDK物理叠层接口不支持4层zIndex去重，切回2层标准叠层并读回零铜基线。",
-            "回退到双层板框基线并补连2条未通网，不要动其余28条已通信号，禁止删改板框。",
-            "删除取消提前铺设的旧铜皮并重跑检查。",
-            "修复 U1 焊盘出口，禁止删改板框。",
+                    input="project-sha256:"+"b"*64,at="2026-12-07T10:00:00Z",official=locks)
+        for valid_quote, targets in (
+            ("修第4步原理图ERC，保留现有图，不要整图回滚。", ["ERC"]),
+            ("因无头SDK物理叠层接口不支持4层zIndex去重，切回2层标准叠层并读回零铜基线。", ["stackup"]),
+            ("回退到双层基线并补连2条未通网，不要动其余28条已通信号，禁止删改板框。", ["未通网"]),
+            ("删除取消提前铺设的旧铜皮并重跑检查。", ["pour"]),
+            ("修复 U1 焊盘出口，禁止删改板框。", ["U1"]),
+            ("同意修复 U1", ["U1"]),
+            ("批准局部返修：U1 焊盘与 R2 阻值", ["U1", "R2"]),
         ):
-            verify.validate_entry(dict(base, targets=["U1"], quote=valid_quote), locks)
-        for refusal_quote in (
-            "不要修复 U1",
-            "请不要修复 U1",
-            "我不同意修复 U1",
-            "本次不允许返修 U1",
-            "不要对 U1 进行任何修改",
-            "禁止删改板框",
-            "修复 U1 焊盘出口，禁止修改 U1",
-            "别改 U1",
-            "先不要修改 U1",
-            "请取消",
-            "先停止",
-            "不同意修改叠层",
-            "禁止开工",
-            "取消返修",
-            "停止执行",
-            "暂缓处理",
-            "确认收到报告",
-            "是否修复 U1",
-            "需要修改 U1 吗",
-            "不，先等等",
+            verify.validate_entry(dict(base, targets=targets, quote=valid_quote), locks)
+        for refusal_quote, targets in (
+            ("仅调整 U2 的位置", ["U1"]),
+            ("调整 U10 的位置", ["U1"]),
+            ("仅修复 U1.2 引脚", ["U1"]),
+            ("同意修复 U1", ["U1", "U2"]),
+            ("修复 U1 焊盘出口，禁止删改板框。", ["U1", "outline"]),
+            ("请阅读 U1 返修记录", ["U1"]),
+            ("查看 U1 修复报告", ["U1"]),
+            ("参考 U1 修复 U2", ["U1"]),
+            ("已修复 U1", ["U1"]),
+            ("如果异常再修复 U1", ["U1"]),
+            ("U1 返修记录", ["U1"]),
+            ("不要修复 U1", ["U1"]),
+            ("请不要修复 U1", ["U1"]),
+            ("我不同意修复 U1", ["U1"]),
+            ("本次不允许返修 U1", ["U1"]),
+            ("不要对 U1 进行任何修改", ["U1"]),
+            ("禁止删改板框", ["U1"]),
+            ("修复 U1 焊盘出口，禁止修改 U1", ["U1"]),
+            ("别改 U1", ["U1"]),
+            ("先不要修改 U1", ["U1"]),
+            ("请取消", ["U1"]),
+            ("先停止", ["U1"]),
+            ("不同意修改叠层", ["stackup"]),
+            ("禁止开工", ["U1"]),
+            ("取消返修", ["U1"]),
+            ("停止执行", ["U1"]),
+            ("暂缓处理", ["U1"]),
+            ("确认收到报告", ["U1"]),
+            ("是否修复 U1", ["U1"]),
+            ("需要修改 U1 吗", ["U1"]),
+            ("不，先等等", ["U1"]),
         ):
             with self.assertRaisesRegex(ValueError, "invalid repair quote or stage"):
-                verify.validate_entry(dict(base, targets=["U1"], quote=refusal_quote), locks)
+                verify.validate_entry(dict(base, targets=targets, quote=refusal_quote), locks)
 
     def test_fab(self):
         spec={"stackup":[1,2],"components":{"J1":{"bom_exclude":True},

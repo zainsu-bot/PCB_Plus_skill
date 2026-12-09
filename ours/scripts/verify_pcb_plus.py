@@ -92,13 +92,34 @@ HARD_REFUSAL = re.compile(
     r"不同意|不批准|不放行|不授权|不允许|不许|不准|不可(?:以)?|不能|不予"
     r"|未批准|未同意|未授权|未确认|未放行|暂不|暂勿|暂缓|延缓"
     r"|拒绝|否决|退回重议|严禁开工|[？?]|是否|(?:吗|呢)(?:[，。；、\s]|$)"
+    r"|如果|假如|假设|或许|也许|可能"
     r"|待定|延后|稍后|待议|再议|再看|考虑|观望"
     r"|确认收到|仅收到|^收到(?:[，。、\s]|$)|^(?:不|否|勿|别|莫|拒|禁|退)(?:[，。、\s]|$)"
 )
 PROTECTED_SCOPE = re.compile(r"其余|其他|其它|无关|整图|整板|全板|已锁|已通|板框|位姿|回滚|覆盖")
+NOUN_COMPOUNDS = re.compile(r"(?:返修|修复|修改|变更|检查|审查)(?:记录|日志|报告|历史|清单|说明|单|台账|结果|意见|建议)")
+READONLY_VERB = re.compile(r"^(?:请|先|仅|只)?\s*(?:阅读|查看|查阅|浏览|检查|核查|核对|汇报|报告|说明|解释|讨论|评估|分析|统计|观察)")
 REPAIR_ACTION = re.compile(
     r"(修复|返修|修改|调整|重排|重建|重绘|重灌|重绑|重跑|补连|补齐|补画|删除|移除|清除|清理|解锁|切换|切回|配置|升级|回退到|更新|倒角|修尾|替换|更换|微调|修)"
 )
+TARGET_ALIASES = {
+    "outline": ("outline", "板框", "外框", "边框"),
+    "stackup": ("stackup", "叠层", "层叠", "层数", "双层", "四层", "六层", "2层", "4层", "6层"),
+    "clearance": ("clearance", "间距", "净距"),
+    "pour": ("pour", "铺铜", "覆铜", "铜皮"),
+    "silkscreen": ("silkscreen", "丝印"),
+}
+
+
+def token_in_text(target, text):
+    aliases = TARGET_ALIASES.get(target.lower(), (target,))
+    for token in aliases:
+        if re.fullmatch(r"[A-Za-z0-9_.-]+", token):
+            if re.search(rf"(?<![A-Za-z0-9_.]){re.escape(token)}(?![A-Za-z0-9_.])", text, re.I):
+                return True
+        elif token in text:
+            return True
+    return False
 
 
 def valid_repair_quote(quote, targets):
@@ -106,12 +127,15 @@ def valid_repair_quote(quote, targets):
     if not body or HARD_REFUSAL.search(body):
         return False
     target_tokens = [t.strip() for t in targets if isinstance(t, str) and t.strip()]
+    if not target_tokens:
+        return False
     clauses = [c.strip() for c in re.split(r"[，。；,;]", body) if c.strip()]
     if not clauses:
         return False
-    affirmative = 0
+    affirmative_clauses = []
     for raw_clause in clauses:
-        clause = re.sub(r"^(?:批准|同意|确认|授权)(?:局部)?(?:返修|修复)?[：:\s]*", "", raw_clause).strip()
+        clause = re.sub(r"^(?:我|现|本次)?(?:批准|同意|确认|授权|允许)(?:局部)?\s*", "", raw_clause).strip()
+        clause = re.sub(r"^(?:返修|修复)[：:]\s*", "返修 ", clause).strip()
         if not clause:
             continue
         if re.match(r"^(?:因|由于)", clause) and not re.search(r"不要|禁止|切勿|不得|勿|别|莫|取消|停止", clause):
@@ -123,19 +147,23 @@ def valid_repair_quote(quote, targets):
         if re.search(r"^(?:但|且|并|同时|另外|此外|请|务必|注意|切记)*\s*(?:不要|禁止|切勿|不得|勿|严禁|别)", clause):
             if not PROTECTED_SCOPE.search(clause):
                 return False
-            if any(re.search(rf"(?<![A-Za-z0-9_]){re.escape(t)}(?![A-Za-z0-9_])", clause, re.I)
-                   if re.fullmatch(r"[A-Za-z0-9_.-]+", t) else (t in clause)
-                   for t in target_tokens):
+            if any(token_in_text(t, clause) for t in target_tokens):
                 return False
             continue
+        if READONLY_VERB.search(clause) or re.match(r"^(?:我|现)?已(?:经)?(?:完成)?(?:修复|返修|修改|调整|删除|更新)", clause):
+            return False
         scrubbed = re.sub(r"回退到|未(?:通|连|灌)|取消(?:提前|旧|残留)", "", clause)
         if re.search(r"不|勿|别|莫|甭|禁|拒|否|未|暂|缓|退|取消|停止", scrubbed):
             return False
-        m = REPAIR_ACTION.search(clause)
-        if not m or len((clause[:m.start()] + clause[m.end():]).strip()) < 2:
+        action_text = NOUN_COMPOUNDS.sub("", clause)
+        action_text = re.sub(r"(?:参考|对照|比对|参照)\s*[A-Za-z0-9_.-]+", "", action_text)
+        m = REPAIR_ACTION.search(action_text)
+        if not m or len((action_text[:m.start()] + action_text[m.end():]).strip()) < 1:
             return False
-        affirmative += 1
-    return affirmative >= 1
+        affirmative_clauses.append(action_text)
+    return bool(affirmative_clauses) and all(
+        any(token_in_text(t, ac) for ac in affirmative_clauses) for t in target_tokens
+    )
 
 
 def validate_entry(entry, locks):
