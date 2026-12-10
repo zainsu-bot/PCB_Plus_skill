@@ -35,12 +35,14 @@
 
 收到带有 `sent this message, not the user` 标记的消息，台账必须如实记为 `approver: "delegate:<sender_thread_id>"`，严禁记为 user。整版删铜、备份覆盖活工程、第 9 步及最终 DFM 投板放行仅接受真人 user 当轮直发。
 
-- 台账 approver 缺省为 user；代理标识使用 delegate: 加线程 ID，ID 仅含 ASCII 字母、数字、下划线、点、冒号或连字符。quote 逐字保存当轮确认选项。
+- 每条 7step-v2 记录必填 approver，真人填写 user；代理标识使用 delegate: 加线程 ID，ID 仅含 ASCII 字母、数字、下划线、点、冒号或连字符。quote 逐字保存当轮确认选项。
 - 真人或外部测试启动器预先提供 --delegation-file，执行 Agent 严禁创建或修改该文件。普通文件须位于工程目录之外，并与台账及全部输入物理独立。
 - 委托 JSON 的 workflow 为 7step-v2，project 为工程绝对路径，delegate 精确匹配 approver。allowed_stages 为第 3–8 步字符串列表，含第 8 步须给布尔 allow_copper_routing: true。
 - issued_at、expires_at 使用带时区 ISO 时间，最长 24 小时；签发记录与当前放行时间均须在有效期。max_entries 为 1–30，同工程同代理有效记录总数受此上限约束。quote 填真人明确委托的单行原话。
+- check-approval 核验记录与委托文件的字段、时间窗及摘要一致性，无法从密码学上鉴别写入者身份。真人与代理的区分依靠宿主的 not the user 标记和如实记账。
+- 执行 Agent 禁止自建委托文件。整版删铜、备份覆盖活工程及最终 DFM 放行须真人当轮直发。这些流程约束依靠宿主与执行者落实；核验器对第 9 步强制检查 approver 等于 user。
 - 成功回执记录 approver，代批附 delegation_path、delegation_sha256。上下文压缩后仍须重验授权文件。
-- 返修选项使用 `确认局部返修 [target1, target2]：<动作说明>`。负责人手打自由原话时，先弹出标准模板获点选确认，再写台账和工程。 目标标识只用 ASCII 字母、数字和 _ . : / -，大小写不敏感去重，方括号与 targets 的集合必须一致。动作说明至少两字。
+- 返修选项使用 `确认局部返修 [target1, target2]：<动作说明>`。负责人手打自由原话时，先弹出标准模板获点选确认，再写台账和工程。 目标标识只用 ASCII 字母、数字和 _ . : / -，大小写不敏感去重，方括号与 targets 的集合必须一致。动作说明至少两字，使用肯定措辞；未通、未连、未灌可用于描述技术状态。说明中识别到的器件位号必须列入目标，带引脚的位号也可由整件目标覆盖。
 
 ## 写通道
 

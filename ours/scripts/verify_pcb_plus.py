@@ -89,6 +89,9 @@ STAGE_START_QUOTES = {
     "9": {"可以开始：投板资料", "确认当前 PCB，可以开始：投板资料"},
 }
 REFUSAL = re.compile(r"不同意|不批准|不放行|不授权|暂缓|暂不|拒绝|否决|取消返修|停止返修|待定|延后|稍后|待议|再议|观望|确认收到|仅收到")
+ACTION_REFUSAL = re.compile(r"[不勿禁拒否暂缓]|未(?!通|连|灌)|取消|停止|待定|延后|稍后|待议|再议|再看|考虑|观望|收到")
+DESIGNATOR = re.compile(r"(?<![A-Za-z0-9_.])(?:IC|LED|CON|CN|SW|TP|FB|[URCLDQJYXFK])\d+(?:\.\d+)?(?![A-Za-z0-9_.])",
+                        re.ASCII | re.IGNORECASE)
 TARGET = re.compile(r"[A-Za-z0-9_.:/-]+")
 
 
@@ -103,12 +106,16 @@ def repair_targets_match(quote, targets):
     if not match or not isinstance(targets,list):
         return False
     action = match[2].strip()
-    if len(action)<2 or re.search(r"[\[\]?？]|可以开始：",action) or REFUSAL.search(action):
+    if len(action)<2 or re.search(r"[\[\]?？]|可以开始：",action) or ACTION_REFUSAL.search(action):
         return False
     named = [t.strip() for t in re.split("[,，、]",match[1])]
     if not all(isinstance(t,str) and TARGET.fullmatch(t) for t in named+targets):
         return False
     expected = {t.lower() for t in targets}
+    for token in DESIGNATOR.findall(action):
+        component = token.lower()
+        if component not in expected and component.partition(".")[0] not in expected:
+            return False
     return len(named)==len(expected)==len(targets) and expected=={t.lower() for t in named}
 
 
@@ -116,7 +123,7 @@ def validate_entry(entry, locks):
     require(entry["workflow"]=="7step-v2", "invalid workflow")
     stage = entry["stage"]
     require(stage in STEPS,"invalid stage")
-    actor = entry.get("approver","user")
+    actor = entry["approver"]
     require(actor=="user" or (isinstance(actor,str) and re.fullmatch(r"delegate:[A-Za-z0-9_.:-]+",actor)),
             "invalid approver")
     require(stage!="9" or actor=="user","stage 9 requires user")
@@ -340,9 +347,9 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
                 continue
             if recorded==project:
                 validated.append((i,entry,at,hashes))
-        within_limit = grant and sum(entry.get("approver")==grant["delegate"] for _,entry,_,_ in validated)<=grant["max_entries"]
+        within_limit = grant and sum(entry["approver"]==grant["delegate"] for _,entry,_,_ in validated)<=grant["max_entries"]
         for i,entry,at,hashes in validated:
-            actor = entry.get("approver","user")
+            actor = entry["approver"]
             if actor!="user" and not (within_limit and actor==grant["delegate"] and entry["stage"] in grant["allowed_stages"]
                                       and issued<=at<=expires):
                 continue
@@ -364,8 +371,8 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
                     start_at < at and same_external_inputs(start_hashes,hashes,checked,project)
                     for start_at,start_hashes in starts):
                 return dict(result,ok=True,verified_inputs=checked,stage=a.stage,at=entry["at"],kind=entry.get("kind","start"),
-                            targets=entry.get("targets",[]),approver=entry.get("approver","user"),
-                            **(receipt if entry.get("approver","user")!="user" else {}))
+                            targets=entry.get("targets",[]),approver=entry["approver"],
+                            **(receipt if entry["approver"]!="user" else {}))
         result["error"] = "no_matching_v2_approval"
     except (KeyError,ValueError,TypeError,OSError) as exc:
         result["error"] = str(exc)

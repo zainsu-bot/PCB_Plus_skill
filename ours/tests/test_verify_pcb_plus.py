@@ -56,7 +56,7 @@ class Checks(unittest.TestCase):
         args = Namespace(enet_file=None,project=str(project),stage="3",input_file=source,input_tag=None,repair_quote=None)
         start = dict(stage="3",quote="可以开始：库冻结",project=str(project),
                      input="project-sha256:"+live+"; enet-sha256:"+digest,
-                     at="2026-11-27T00:00:00Z",official={"api":"a"*40},workflow="7step-v2")
+                     at="2026-11-27T00:00:00Z",official={"api":"a"*40},approver="user",workflow="7step-v2")
         def check(rows,ok):
             res=verify.approval(args,approvals_path=self.data("ledger",{"entries":rows}),lock_path=lock)
             self.assertEqual(res["ok"],ok,res)
@@ -136,7 +136,7 @@ class Checks(unittest.TestCase):
             return hashlib.sha256(path.read_bytes()).hexdigest()
         def inputs():
             return "project-sha256:"+digest(project)+";sha256:"+digest(extra)
-        start = dict(stage="6",workflow="7step-v2",at="2026-01-01T00:00:00Z",
+        start = dict(stage="6",approver="user",workflow="7step-v2",at="2026-01-01T00:00:00Z",
                      project=str(project),quote="可以开始：板框机械",input=inputs(),
                      official=verify.parse_lock((ROOT/"ours/official.lock").read_bytes()))
         def check(rows,ok,source,**options):
@@ -172,7 +172,7 @@ class Checks(unittest.TestCase):
         file=self.data("plan.json",plan)
         locks=verify.parse_lock((ROOT/"ours/official.lock").read_bytes())
         base="project-sha256:"+digest(project)+";enet-sha256:"+digest(enet)
-        row=dict(stage="8",workflow="7step-v2",at="2026-01-01T00:00:00Z",project=str(project),official=locks,
+        row=dict(stage="8",approver="user",workflow="7step-v2",at="2026-01-01T00:00:00Z",project=str(project),official=locks,
                  quote="1. (Recommended) 确认四段式布线规划单，可以开始：布线")
         def sign():
             row["input"]=base+";routing-plan-sha256:"+digest(file)
@@ -260,7 +260,7 @@ class Checks(unittest.TestCase):
         project_token="project-sha256:"+digest(project)
         net_token="enet-sha256:"+digest(enet)
         def check(tokens,source,ok,*options):
-            row=dict(stage="3",project=str(project),workflow="7step-v2",input=tokens,
+            row=dict(stage="3",project=str(project),approver="user",workflow="7step-v2",input=tokens,
                      at="2026-11-27T00:00:00Z",quote="可以开始：库冻结",official={"api":"a"*40})
             (ours/"approvals.json").write_text(json.dumps({"entries":[row]}))
             run=subprocess.run([sys.executable,"-B",str(script),"check-approval","--project",str(project),
@@ -872,9 +872,9 @@ class Checks(unittest.TestCase):
 
     def test_structured_repair_targets(self):
         locks = {"api":"a"*40}
-        base = dict(workflow="7step-v2",stage="6",kind="repair",project=str(self.root),
+        base = dict(approver="user",workflow="7step-v2",stage="6",kind="repair",project=str(self.root),
                     input="project-sha256:"+"b"*64,at="2026-12-07T10:00:00Z",official=locks)
-        for quote,targets in (("确认局部返修 [U2]：把 U2 调整到板框中心，不要整图回滚",["u2"]),
+        for quote,targets in (("确认局部返修 [U2]：把 U2 调整到板框中心",["u2"]),
                               ("1. (Recommended) 确认局部返修 [U1、U2]: 调整位置",["u2","u1"])):
             verify.validate_entry(dict(base,quote=quote,targets=targets),locks)
         for text,targets in (("把 U2 调整到板框中心",["U2"]),("确认局部返修 [U2]：调整位置",["U2","outline"]),
@@ -885,6 +885,31 @@ class Checks(unittest.TestCase):
         for action in ("暂缓","确认收到","调整？","可以开始：布线","增加[R1]","修"):
             with self.assertRaises(ValueError):
                 verify.validate_entry(dict(base,quote="确认局部返修 [U2]："+action,targets=["U2"]),locks)
+
+    def test_explicit_approver_and_repair_scope_cli(self):
+        project = self.data("board.eprj2", {})
+        start = dict(workflow="7step-v2", approver="user", project=str(project),
+                     official=verify.parse_lock((ROOT/"ours/official.lock").read_bytes()),
+                     input="project-sha256:"+hashlib.sha256(project.read_bytes()).hexdigest(),
+                     at="2026-01-01T00:00:00Z")
+        for stage in ("9", "6"):
+            start.update(stage=stage, quote=verify.STEPS[stage][1])
+            args = dict(project=project, stage=stage, input_file=project,
+                        approvals=self.data("ledger", {"entries":[start]}))
+            self.cli("check-approval", **args)
+            self.data("ledger", {"entries":[{k:v for k,v in start.items() if k!="approver"}]})
+            self.cli("check-approval", False, **args)
+        for targets, action, ok in (
+                (["U1"], "调整 U2 位置", False), (["U1","outline"], "移动 U1", True),
+                (["U1"], "不要修改 U1", False), (["U1"], "暂缓", False),
+                (["U1"], "补布 u1.2 未通网络", True), (["U1.1"], "连接 U1.2", False),
+                (["U1.1"], "修复 U1.1 未连焊盘", True), (["TP1"], "检查未灌区域", True),
+                (["TP1"], "尚未批准", False)):
+            with self.subTest(action=action):
+                quote = "确认局部返修 ["+", ".join(targets)+"]："+action
+                repair = dict(start, kind="repair", targets=targets, quote=quote, at="2026-01-01T01:00:00Z")
+                self.data("ledger", {"entries":[start, repair]})
+                self.cli("check-approval", ok, repair_quote=quote, **args)
 
     def test_delegation_file(self):
         from datetime import datetime,timedelta,timezone
