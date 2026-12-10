@@ -602,6 +602,7 @@ class Checks(unittest.TestCase):
           dmt_Pcb:{getCurrentPcbInfo:()=>({uuid:'pcb'})},pcb_Document:{getCanvasOrigin:()=>({x:3,y:4})},
           pcb_PrimitiveComponent:{...api(c),getAllPinsByPrimitiveId:()=>[p]},pcb_PrimitivePad:api(p),
           pcb_PrimitiveVia:api(object({X:50,Y:0,Net:'GND',Diameter:10,HoleDiameter:4,ViaType:0})),
+          pcb_PrimitiveFill:api(object({Layer:12,FillMode:0,ComplexPolygon:{getSource:()=>[150,60,160,60,160,50,150,50]}})),
           pcb_PrimitivePolyline:api(poly),pcb_PrimitiveArc:api(),pcb_PrimitiveLine:api(),
           pcb_PrimitivePour:api(object({PrimitiveId:'pour_1',Net:'GND',Layer:2})),
           pcb_PrimitivePoured:api(object({PourPrimitiveId:'pour_1',Layer:2,
@@ -611,6 +612,7 @@ class Checks(unittest.TestCase):
         board=json.loads(subprocess.check_output(["node","-e",mock,str(script)]))
         self.assertEqual(board["fills"][0]["pour_id"],"pour_1")
         self.assertEqual(board["copper_layers"],[1,15,16,2])
+        self.assertEqual(board["cutouts"], [[[150,60],[160,60],[160,50],[150,50],[150,60]]])
         self.assertEqual(board["outline"],[[0,100],[200,100],[200,-100],[0,-100],[0,100]])
         self.assertEqual(board["stackup"]["total_thickness"],1.6)
         self.assertAlmostEqual(board["vias"][0]["hole_diameter_mm"],4*.0254)
@@ -621,6 +623,13 @@ class Checks(unittest.TestCase):
         self.assertEqual(board["origin"],{"x":3,"y":4})
         self.cli("check-placement",current=self.data("export",board))
         self.cli("check-copper",board=self.data("export",board))
+        slot_mock = mock.replace("150,60,160,60,160,50,150,50", "45,5,55,5,55,-5,45,-5")
+        slotted = self.data("slotted", json.loads(subprocess.check_output(["node","-e",slot_mock,str(script)])))
+        for command, flag in (("check-placement","--current"), ("check-copper","--board")):
+            result = subprocess.run([sys.executable,str(SCRIPT),command,flag,str(slotted)],capture_output=True,text=True)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("cutout", result.stdout)
+
         arc = "object({Layer:1,StartX:75,StartY:0,EndX:100,EndY:25,ArcAngle:90,LineWidth:4,Net:'A',PrimitiveId:'arc'})"
         for spec,shape in (("['OVAL',60,24]","oval"),("['NGON',30,6]","ngon"),
                            ("['RECT',30,20,5]","rect"),("['ELLIPSE',30,20]","ellipse"),

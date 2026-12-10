@@ -27,6 +27,7 @@ def official_dir(explicit=None, root=ROOT):
 def protected_skill_roots():
     return [
         LEXICAL_ROOT,
+        Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve() / "skills",
         ROOT,
         *(Path.home() / p for p in (".agents/skills", ".codex/skills", ".gemini/config", ".claude/skills")),
     ]

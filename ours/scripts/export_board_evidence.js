@@ -256,6 +256,18 @@ return await (async () => {
       return (a[1]>y)!==(b[1]>y) && x<(b[0]-a[0])*(y-a[1])/(b[1]-a[1])+a[0] ? !odd : odd;
     },false);
   }
+  for (const fill of await eda.pcb_PrimitiveFill.getAll()) {
+    if (fill.getState_Layer() !== 12) continue;
+    if ((fill.getState_FillMode() ?? 0) !== 0) throw Error("Unsupported board slot fill mode");
+    const polygon = fill.getState_ComplexPolygon();
+    const paths = typeof polygon.getSourceStrictComplex === "function" ?
+      polygon.getSourceStrictComplex() : [polygon.getSource()];
+    if (paths.length !== 1) throw Error("Compound board slot requires review");
+    const ring = discretizePolygonSource(paths[0]);
+    if (!nearPt(ring[0], ring.at(-1))) ring.push([...ring[0]]);
+    if (ring.length < 4 || area(ring) === 0) throw Error("Degenerate board slot");
+    cutouts.push(ring);
+  }
   if (cutouts.some(r=>!r.every(p=>inside(p,outline)))) throw Error("Separate board outlines require review");
   const pours=(await eda.pcb_PrimitivePour.getAll()).map(p=>({id:p.getState_PrimitiveId(),net:p.getState_Net(),layer:p.getState_Layer()}));
   const fills=[];
