@@ -12,7 +12,7 @@ import re
 import sys
 import unicodedata
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from itertools import combinations
 from pathlib import Path
@@ -88,120 +88,38 @@ STAGE_START_QUOTES = {
     "8": {"确认布线规划单，可以开始：布线", "确认四段式布线规划单，可以开始：布线"},
     "9": {"可以开始：投板资料", "确认当前 PCB，可以开始：投板资料"},
 }
-HARD_REFUSAL = re.compile(
-    r"不同意|不批准|不放行|不授权|不允许|不许|不准|不可(?:以)?|不能|不予"
-    r"|未批准|未同意|未授权|未确认|未放行|暂不|暂勿|暂缓|延缓"
-    r"|拒绝|否决|退回重议|严禁开工|[？?]|是否|(?:吗|呢)(?:[，。；、\s]|$)"
-    r"|如果|假如|假设|或许|也许|可能"
-    r"|已完成|已经|完毕|已被|^已对|刚(?:刚)?|(?:返修|修复|修改|调整|删除|更新|补连|重灌)(?:完成|了)|了$"
-    r"|待定|延后|稍后|待议|再议|再看|考虑|观望"
-    r"|确认收到|仅收到|^收到(?:[，。、\s]|$)|^(?:不|否|勿|别|莫|拒|禁|退)(?:[，。、\s]|$)"
-)
-PROTECTED_SCOPE = re.compile(r"其余|其他|其它|无关|整图|整板|全板|已锁|已通|板框|位姿|回滚|覆盖")
-NOUN_COMPOUNDS = re.compile(r"(?:返修|修复|修改|变更|检查|审查)(?:记录|日志|报告|历史|清单|说明|单|台账|结果|意见|建议)")
-READONLY_VERB = re.compile(r"^(?:请|先|仅|只)?\s*(?:阅读|查看|查阅|浏览|检查|核查|核对|汇报|报告|说明|解释|讨论|评估|分析|统计|观察)")
-_REF_NOUN = r"(?:[A-Za-z0-9_.-]+|板框|外框|边框|叠层|层叠|铺铜|覆铜|铜皮|丝印|间距|净距|过孔|焊盘)"
-PURPOSE_TAIL = re.compile(
-    r"(?:(?:到|至|往|向|距|离|沿着?|绕开?|位于|处于|落在|进入|贴近|居中于?)\s*" + _REF_NOUN
-    + r"|以(?:免|防|避|便|作)|使(?:其|之)?|从而|避免|避开|远离|靠近|紧邻|参考|对照|对齐|相对于).*$"
-)
-REFDES_TOKEN = re.compile(r"(?<![A-Za-z0-9_.])(?:IC|LED|CON|CN|SW|TP|FB|[URCLDQJYXFK])\d+(?:\.\d+)?(?![A-Za-z0-9_.])")
-LANDMARK_MOD = re.compile(_REF_NOUN + r"\s*(?:旁边|附近|周围|左侧|右侧|上方|下方|背面|腹底|外围|内部|内侧|外侧|中心|边缘)的\s*")
-PREP_PHRASE = re.compile(r"(?:按(?:照)?|以|依(?:据)?|参(?:考|照)|对(?:照|齐)|相(?:对|比)于?|距(?:离)?|靠近|远离|绕开|避开)\s*" + _REF_NOUN + r"(?:[^，。；,;]*?(?:基准|参考|位置|方向|中心|边缘|间距))?")
-REPAIR_ACTION = re.compile(
-    r"(修复|返修|修改|调整|重排|重建|重绘|重灌|重绑|重跑|补连|补齐|补画|删除|移除|清除|清理|解锁|切换|切回|配置|升级|回退到|更新|倒角|修尾|替换|更换|微调|修)"
-)
-TARGET_ALIASES = {
-    "outline": ("outline", "板框", "外框", "边框"),
-    "stackup": ("stackup", "叠层", "层叠", "层数", "双层", "四层", "六层", "2层", "4层", "6层"),
-    "clearance": ("clearance", "间距", "净距"),
-    "pour": ("pour", "铺铜", "覆铜", "铜皮"),
-    "silkscreen": ("silkscreen", "丝印"),
-}
+REFUSAL = re.compile(r"不同意|不批准|不放行|不授权|暂缓|暂不|拒绝|否决|取消返修|停止返修|待定|延后|稍后|待议|再议|观望|确认收到|仅收到")
+TARGET = re.compile(r"[A-Za-z0-9_.:/-]+")
 
 
-def token_in_text(target, text):
-    aliases = TARGET_ALIASES.get(target.lower(), (target,))
-    for token in aliases:
-        if re.fullmatch(r"[A-Za-z0-9_.-]+", token):
-            if re.search(rf"(?<![A-Za-z0-9_.]){re.escape(token)}(?![A-Za-z0-9_.])", text, re.I):
-                return True
-        elif token in text:
-            return True
-    return False
+def clean_line(value):
+    return (isinstance(value,str) and value and value == value.strip()
+            and len(value.splitlines()) == 1
+            and all(unicodedata.category(ch) not in {"Cc","Cf","Zl","Zp"} for ch in value))
 
 
-def valid_repair_quote(quote, targets):
-    body = UI_PREFIX.sub("", quote, count=1).strip()
-    if not body or HARD_REFUSAL.search(body):
+def repair_targets_match(quote, targets):
+    match = re.fullmatch(r"确认局部返修\s*\[([^\[\]]+)\]\s*[：:]\s*(.+)", UI_PREFIX.sub("",quote,count=1))
+    if not match or not isinstance(targets,list):
         return False
-    target_tokens = [t.strip() for t in targets if isinstance(t, str) and t.strip()]
-    if not target_tokens:
+    action = match[2].strip()
+    if len(action)<2 or re.search(r"[\[\]?？]|可以开始：",action) or REFUSAL.search(action):
         return False
-    clauses = [c.strip() for c in re.split(r"[，。；,;]", body) if c.strip()]
-    if not clauses:
+    named = [t.strip() for t in re.split("[,，、]",match[1])]
+    if not all(isinstance(t,str) and TARGET.fullmatch(t) for t in named+targets):
         return False
-    affirmative_clauses = []
-    for raw_clause in clauses:
-        clause = re.sub(r"^(?:我|现|本次)?(?:批准|同意|确认|授权|允许)(?:局部)?\s*", "", raw_clause).strip()
-        clause = re.sub(r"^(?:返修|修复)[：:]\s*", "返修 ", clause).strip()
-        if not clause:
-            continue
-        if re.match(r"^(?:因|由于)", clause) and not re.search(r"不要|禁止|切勿|不得|勿|别|莫|取消|停止", clause):
-            if re.search(r"不支持|未实现|未收敛|未通|未连|未灌", clause):
-                continue
-            return False
-        if re.match(r"^(?:保留|维持)", clause) and not re.search(r"不|勿|别|莫|禁|拒|否|未|暂|缓|取消|停止", clause):
-            continue
-        if re.search(r"^(?:但|且|并|同时|另外|此外|请|务必|注意|切记)*\s*(?:不要|禁止|切勿|不得|勿|严禁|别)", clause):
-            if not PROTECTED_SCOPE.search(clause):
-                return False
-            if any(token_in_text(t, clause) for t in target_tokens):
-                return False
-            continue
-        if READONLY_VERB.search(clause) or re.match(r"^(?:我|现)?已(?:修复|返修|修改|调整|删除|更新|重排|重建|重绘|重灌|补连)", clause):
-            return False
-        scrubbed = re.sub(r"回退到|未(?:通|连|灌)|取消(?:提前|旧|残留)", "", clause)
-        if re.search(r"不|勿|别|莫|甭|禁|拒|否|未|暂|缓|退|取消|停止", scrubbed):
-            return False
-        action_text = NOUN_COMPOUNDS.sub("", clause)
-        ba = re.match(r"^(?:请|仅|只)?\s*(?:把|将)\s*(.+)$", action_text)
-        if ba:
-            inner = PREP_PHRASE.sub(" ", ba.group(1))
-            m = re.search(r"放在|" + REPAIR_ACTION.pattern, inner)
-            if not m or not inner[:m.start()].strip():
-                return False
-            ba_patient = inner[:m.start()]
-            if m.group() == "放在" or REFDES_TOKEN.search(ba_patient):
-                obj_span = ba_patient
-            else:
-                tail_domain = REFDES_TOKEN.sub(" ", PURPOSE_TAIL.sub("", inner[m.end():]))
-                obj_span = ba_patient + " " + tail_domain
-        else:
-            m = REPAIR_ACTION.search(action_text)
-            if not m:
-                return False
-            obj_span = PURPOSE_TAIL.sub("", action_text[m.end():])
-        obj_span = LANDMARK_MOD.sub("", PREP_PHRASE.sub(" ", obj_span)).strip()
-        if not obj_span:
-            return False
-        affirmative_clauses.append(obj_span)
-    if not affirmative_clauses:
-        return False
-    if not all(any(token_in_text(t, ac) for ac in affirmative_clauses) for t in target_tokens):
-        return False
-    declared_upper = {t.upper() for t in target_tokens}
-    for ac in affirmative_clauses:
-        for m_ref in REFDES_TOKEN.finditer(ac):
-            if m_ref.group(0).upper() not in declared_upper:
-                return False
-    return True
+    expected = {t.lower() for t in targets}
+    return len(named)==len(expected)==len(targets) and expected=={t.lower() for t in named}
 
 
 def validate_entry(entry, locks):
     require(entry["workflow"]=="7step-v2", "invalid workflow")
     stage = entry["stage"]
     require(stage in STEPS,"invalid stage")
+    actor = entry.get("approver","user")
+    require(actor=="user" or (isinstance(actor,str) and re.fullmatch(r"delegate:[A-Za-z0-9_.:-]+",actor)),
+            "invalid approver")
+    require(stage!="9" or actor=="user","stage 9 requires user")
     project = Path(entry["project"])
     require(project.is_absolute(), "invalid project path")
     hashes = {}
@@ -219,9 +137,7 @@ def validate_entry(entry, locks):
     require(at.utcoffset() is not None, "timestamp needs timezone")
     kind = entry.get("kind","start")
     quote = entry["quote"]
-    clean = (isinstance(quote,str) and quote and quote == quote.strip()
-             and len(quote.splitlines()) == 1
-             and all(unicodedata.category(ch) not in {"Cc","Cf","Zl","Zp"} for ch in quote))
+    clean = clean_line(quote)
     if kind=="start":
         require(clean and UI_PREFIX.sub("",quote,count=1) in STAGE_START_QUOTES[stage], "invalid start quote")
     else:
@@ -230,7 +146,7 @@ def validate_entry(entry, locks):
         targets = entry["targets"]
         require(isinstance(targets,list) and targets and all(isinstance(t,str) and t.strip() for t in targets),
                 "missing repair targets")
-        require(valid_repair_quote(quote, targets), "invalid repair quote or stage")
+        require(repair_targets_match(quote, targets), "invalid repair quote or stage")
     return project.resolve(), at, hashes
 
 
@@ -338,6 +254,34 @@ def validate_routing_plan(plan, board, enet_hash, placement_hash):
     require(not side_issues(components(board),constraints),"placement side mismatch")
 
 
+def read_delegation(filename, project, inputs):
+    path = Path(filename).resolve(strict=True)
+    project_dir = project if project.is_dir() else project.parent
+    require(path.is_file() and not path.is_relative_to(project_dir),"delegation inside project or not a file")
+    require(not any(path.samefile(other) for other in inputs),"delegation overlaps an input")
+    raw = path.read_bytes()
+    grant = json.loads(raw)
+    require(isinstance(grant,dict) and grant.get("workflow")=="7step-v2","invalid delegation workflow")
+    subject = Path(grant["project"])
+    require(subject.is_absolute() and subject.resolve()==project,"invalid delegation project")
+    require(isinstance(grant["delegate"],str) and re.fullmatch(r"delegate:[A-Za-z0-9_.:-]+",grant["delegate"]),
+            "invalid delegate")
+    stages = grant["allowed_stages"]
+    require(isinstance(stages,list) and stages and all(s in ("3","4","5","6","7","8") for s in stages),
+            "invalid delegated stages")
+    require("8" not in stages or grant.get("allow_copper_routing") is True,"routing delegation required")
+    require(all(isinstance(grant[k],str) for k in ("issued_at","expires_at")),"invalid delegation timestamp")
+    issued,expires = [datetime.fromisoformat(grant[k].replace("Z","+00:00")) for k in ("issued_at","expires_at")]
+    require(issued.utcoffset() is not None and expires.utcoffset() is not None
+            and timedelta(0)<expires-issued<=timedelta(days=1),"invalid delegation interval")
+    require(issued<=datetime.now(timezone.utc)<=expires,"delegation not currently valid")
+    limit = grant["max_entries"]
+    require(type(limit) is int and 1<=limit<=30,"invalid delegation limit")
+    require(clean_line(grant["quote"]) and not REFUSAL.search(grant["quote"])
+            and not re.search(r"不|勿|禁止|撤销|取消|停止|未授权",grant["quote"]),"invalid delegation quote")
+    return grant, issued, expires, {"delegation_path":str(path),"delegation_sha256":sha256(raw).hexdigest()}
+
+
 def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SKILL_ROOT/"ours/official.lock"):
     external = getattr(a, "approvals", None)
     if external:
@@ -381,6 +325,10 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
         starts, candidates = [], []
         entries = json.loads(raw)["entries"]
         require(isinstance(entries,list), "invalid ledger")
+        grant = None
+        if getattr(a,"delegation_file",None):
+            grant,issued,expires,receipt = read_delegation(a.delegation_file,project,[approvals_path,*evidence])
+        validated = []
         for i,entry in enumerate(entries):
             try:
                 require(isinstance(entry,dict),"invalid entry")
@@ -390,7 +338,15 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
             except (KeyError,ValueError,TypeError,AttributeError,OSError,RuntimeError) as exc:
                 result["warnings"].append({"index":i,"reason":str(exc)})
                 continue
-            if recorded!=project or entry["stage"]!=a.stage:
+            if recorded==project:
+                validated.append((i,entry,at,hashes))
+        within_limit = grant and sum(entry.get("approver")==grant["delegate"] for _,entry,_,_ in validated)<=grant["max_entries"]
+        for i,entry,at,hashes in validated:
+            actor = entry.get("approver","user")
+            if actor!="user" and not (within_limit and actor==grant["delegate"] and entry["stage"] in grant["allowed_stages"]
+                                      and issued<=at<=expires):
+                continue
+            if entry["stage"]!=a.stage:
                 continue
             kind = entry.get("kind","start")
             if kind=="start":
@@ -408,7 +364,8 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
                     start_at < at and same_external_inputs(start_hashes,hashes,checked,project)
                     for start_at,start_hashes in starts):
                 return dict(result,ok=True,verified_inputs=checked,stage=a.stage,at=entry["at"],kind=entry.get("kind","start"),
-                            targets=entry.get("targets",[]))
+                            targets=entry.get("targets",[]),approver=entry.get("approver","user"),
+                            **(receipt if entry.get("approver","user")!="user" else {}))
         result["error"] = "no_matching_v2_approval"
     except (KeyError,ValueError,TypeError,OSError) as exc:
         result["error"] = str(exc)
@@ -1602,7 +1559,7 @@ def main():
     parser = JsonParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, handler, required, optional in (
-        ("check-approval",approval,"project stage input-file","input-tag repair-quote enet-file approvals routing-plan placement-baseline"),
+        ("check-approval",approval,"project stage input-file","input-tag repair-quote enet-file approvals routing-plan placement-baseline delegation-file"),
         ("slice-pdf",slice_pdf,"pdf out-dir vendor mpn package","pages"),
         ("check-netlist",netlist,"netlist","allow-single-pin-prefix allow-bridged-pair reference-netlist allow-reference-diff"),
         ("check-placement",placement,"current","locked-baseline ratsnest-eval"),

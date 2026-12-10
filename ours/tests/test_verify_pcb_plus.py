@@ -108,7 +108,7 @@ class Checks(unittest.TestCase):
         args.input_tag="project-sha256"
         check([start],False)
         args.input_tag=None
-        repair=dict(start,kind="repair",quote="仅修复 U1 的符号",targets=["U1"],at="2026-11-27T01:00:00Z")
+        repair=dict(start,kind="repair",quote="确认局部返修 [U1]：修复符号",targets=["U1"],at="2026-11-27T01:00:00Z")
         check([repair],False)
         for text in ("确认收到 U1","稍后决定","再议 U1","观望","暂缓修复 U1","不要修复 U1","修复\u200bU1","修复\u2029U1"," 修复 U1","请修复 U1，可以开始：布线","请修复\nU1"):
             args.repair_quote=text
@@ -147,7 +147,7 @@ class Checks(unittest.TestCase):
         check([dict(start,input=both_project)],False,project,input_tag="sha256")
         self.data("board.eprj2", {"revision":1})
         repair = dict(start,kind="repair",at="2026-01-02T00:00:00Z",targets=["outline"],
-                      quote="调整板框圆角",input=inputs())
+                      quote="确认局部返修 [outline]：调整板框圆角",input=inputs())
         options = dict(repair_quote=repair["quote"])
         result = check([start,repair],True,extra,input_tag="sha256",**options)
         self.assertEqual(result["kind"],"repair")
@@ -184,6 +184,21 @@ class Checks(unittest.TestCase):
         sign()
         result=check(True)
         self.assertEqual(result["verified_inputs"]["placement-baseline"]["sha256"],digest(placement))
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        delegated = dict(row, approver="delegate:router", at=now.isoformat())
+        grant = dict(workflow="7step-v2", project=str(project), delegate=delegated["approver"],
+                     allowed_stages=["8"], issued_at=(now-timedelta(hours=1)).isoformat(),
+                     expires_at=(now+timedelta(hours=1)).isoformat(), max_entries=1, quote="授权本轮布线")
+        with tempfile.TemporaryDirectory() as external:
+            grant_path = Path(external)/"delegation.json"
+            grant_path.write_text(json.dumps(grant), encoding="utf8")
+            check(False, entries=[delegated], delegation_file=grant_path)
+            grant["allow_copper_routing"] = True
+            grant_path.write_text(json.dumps(grant), encoding="utf8")
+            approved = check(True, entries=[delegated], delegation_file=grant_path)
+            self.assertEqual(approved["delegation_sha256"], digest(grant_path))
+            self.assertEqual(Path(approved["delegation_path"]), grant_path.resolve())
         check(True,routing_plan=file,input_file=project)
         check(False,enet_file=None)
         check(False,placement_baseline=None)
@@ -218,7 +233,7 @@ class Checks(unittest.TestCase):
         self.data("plan.json",plan)
         sign()
         start_b = dict(row)
-        repair = dict(row,kind="repair",at="2026-01-02T00:00:00Z",quote="修复 CLK 走线",targets=["CLK"])
+        repair = dict(row,kind="repair",at="2026-01-02T00:00:00Z",quote="确认局部返修 [CLK]：修复走线",targets=["CLK"])
         check(False,entries=[start_a,repair],repair_quote=repair["quote"])
         check(True,entries=[start_b])
         project.write_bytes(b"board after routing")
@@ -855,81 +870,53 @@ class Checks(unittest.TestCase):
         self.assertEqual({i[0] for i in bad_res["constraint_issues"]},
                          {"trace_width_below_min","via_diameter_below_min","via_hole_below_min"})
 
-    def test_repair_quote_technical_negations(self):
-        locks = {"api": "a"*40}
-        base = dict(workflow="7step-v2",stage="6",kind="repair",project=str((self.root/"b.eprj3").resolve()),
+    def test_structured_repair_targets(self):
+        locks = {"api":"a"*40}
+        base = dict(workflow="7step-v2",stage="6",kind="repair",project=str(self.root),
                     input="project-sha256:"+"b"*64,at="2026-12-07T10:00:00Z",official=locks)
-        for valid_quote, targets in (
-            ("修第4步原理图ERC，保留现有图，不要整图回滚。", ["ERC"]),
-            ("因无头SDK物理叠层接口不支持4层zIndex去重，切回2层标准叠层并读回零铜基线。", ["stackup"]),
-            ("回退到双层基线并补连2条未通网，不要动其余28条已通信号，禁止删改板框。", ["未通网"]),
-            ("删除取消提前铺设的旧铜皮并重跑检查。", ["pour"]),
-            ("修复 U1 焊盘出口，禁止删改板框。", ["U1"]),
-            ("同意修复 U1", ["U1"]),
-            ("批准局部返修：U1 焊盘与 R2 阻值", ["U1", "R2"]),
-            ("把 U1 和 R2 的偏位焊盘微调对齐", ["U1", "R2"]),
-            ("把 U2 调整到 U1 右侧", ["U2"]),
-            ("把 U2 调整到板框中心", ["U2"]),
-            ("把 3V3 调整到距板框 2mm 处", ["3V3"]),
-            ("把 U2 放在板框中心", ["U2"]),
-            ("调整 U2 到 U1 右侧", ["U2"]),
-            ("调整 U1 与 U2 的位置", ["U1", "U2"]),
-        ):
-            verify.validate_entry(dict(base, targets=targets, quote=valid_quote), locks)
-        for refusal_quote, targets in (
-            ("把 U2 调整到板框中心", ["U2", "outline"]),
-            ("把 3V3 调整到距板框 2mm 处", ["3V3", "outline"]),
-            ("把 U2 放在板框中心", ["U2", "outline"]),
-            ("调整 U2 到板框中心", ["U2", "outline"]),
-            ("以板框为基准调整 U2", ["U2", "outline"]),
-            ("把 U2 按板框中心调整", ["U2", "outline"]),
-            ("调整板框边缘的 U2", ["U2", "outline"]),
-            ("把 U2 调整到 U1 右侧", ["U1", "U2"]),
-            ("把 U2 调整到 U1 右侧", ["U1"]),
-            ("调整 U2 到 U1 右侧", ["U1", "U2"]),
-            ("以 U1 为定位基准调整 U2 的位置", ["U1"]),
-            ("修复 U1 已完成", ["U1"]),
-            ("修复了 U1", ["U1"]),
-            ("U1 已调整了", ["U1"]),
-            ("批准局部返修：U1 焊盘与 R2 阻值", ["U1"]),
-            ("修改 U1 完毕", ["U1"]),
-            ("修复 U2 以避开 U1", ["U1"]),
-            ("调整 U1 旁边的 U2", ["U1"]),
-            ("把 U2 按 U1 的基准位置调整", ["U1"]),
-            ("仅调整 U2 的位置", ["U1"]),
-            ("调整 U10 的位置", ["U1"]),
-            ("仅修复 U1.2 引脚", ["U1"]),
-            ("同意修复 U1", ["U1", "U2"]),
-            ("修复 U1 焊盘出口，禁止删改板框。", ["U1", "outline"]),
-            ("请阅读 U1 返修记录", ["U1"]),
-            ("查看 U1 修复报告", ["U1"]),
-            ("参考 U1 修复 U2", ["U1"]),
-            ("已修复 U1", ["U1"]),
-            ("如果异常再修复 U1", ["U1"]),
-            ("U1 返修记录", ["U1"]),
-            ("不要修复 U1", ["U1"]),
-            ("请不要修复 U1", ["U1"]),
-            ("我不同意修复 U1", ["U1"]),
-            ("本次不允许返修 U1", ["U1"]),
-            ("不要对 U1 进行任何修改", ["U1"]),
-            ("禁止删改板框", ["U1"]),
-            ("修复 U1 焊盘出口，禁止修改 U1", ["U1"]),
-            ("别改 U1", ["U1"]),
-            ("先不要修改 U1", ["U1"]),
-            ("请取消", ["U1"]),
-            ("先停止", ["U1"]),
-            ("不同意修改叠层", ["stackup"]),
-            ("禁止开工", ["U1"]),
-            ("取消返修", ["U1"]),
-            ("停止执行", ["U1"]),
-            ("暂缓处理", ["U1"]),
-            ("确认收到报告", ["U1"]),
-            ("是否修复 U1", ["U1"]),
-            ("需要修改 U1 吗", ["U1"]),
-            ("不，先等等", ["U1"]),
-        ):
-            with self.assertRaisesRegex(ValueError, "invalid repair quote or stage"):
-                verify.validate_entry(dict(base, targets=targets, quote=refusal_quote), locks)
+        for quote,targets in (("确认局部返修 [U2]：把 U2 调整到板框中心，不要整图回滚",["u2"]),
+                              ("1. (Recommended) 确认局部返修 [U1、U2]: 调整位置",["u2","u1"])):
+            verify.validate_entry(dict(base,quote=quote,targets=targets),locks)
+        for text,targets in (("把 U2 调整到板框中心",["U2"]),("确认局部返修 [U2]：调整位置",["U2","outline"]),
+                             ("确认局部返修 [U2,outline]：调整位置",["U2"]),("确认局部返修 [U2,u2]：调整位置",["U2"]),
+                             ("确认局部返修 [U2]：调整位置",["U2","u2"]),("确认局部返修 [U2,]：调整位置",["U2"])):
+            with self.assertRaises(ValueError):
+                verify.validate_entry(dict(base,quote=text,targets=targets),locks)
+        for action in ("暂缓","确认收到","调整？","可以开始：布线","增加[R1]","修"):
+            with self.assertRaises(ValueError):
+                verify.validate_entry(dict(base,quote="确认局部返修 [U2]："+action,targets=["U2"]),locks)
+
+    def test_delegation_file(self):
+        from datetime import datetime,timedelta,timezone
+        work=self.root/"work"
+        work.mkdir()
+        project=work/"board.eprj2"
+        project.write_bytes(b"board")
+        now=datetime.now(timezone.utc)
+        actor="delegate:review-1"
+        row=dict(workflow="7step-v2",stage="6",project=str(project),approver=actor,at=now.isoformat(),
+                 input="project-sha256:"+hashlib.sha256(b"board").hexdigest(),quote="可以开始：板框机械",
+                 official=verify.parse_lock((ROOT/"ours/official.lock").read_bytes()))
+        grant=dict(workflow="7step-v2",project=str(project),delegate=actor,allowed_stages=["6"],
+                   issued_at=(now-timedelta(hours=1)).isoformat(),expires_at=(now+timedelta(hours=1)).isoformat(),
+                   max_entries=1,quote="授权监管线程批准本阶段")
+        ledger=self.data("ledger",{"entries":[row]})
+        def check(ok,**opts):
+            return self.cli("check-approval",ok,project=project,stage=row["stage"],input_file=project,approvals=ledger,**opts)
+        def delegated(ok,**changes):
+            return check(ok,delegation_file=self.data("grant",dict(grant,**changes)))
+        self.assertEqual(delegated(True)["approver"],actor)
+        check(False)
+        check(False,delegation_file=ledger)
+        delegated(False,expires_at=(now+timedelta(days=2)).isoformat())
+        delegated(False,expires_at=(now-timedelta(minutes=1)).isoformat())
+        delegated(False,allowed_stages=["6","8"])
+        delegated(False,allowed_stages=["6","9"])
+        self.data("ledger",{"entries":[row,row]})
+        delegated(False)
+        row.update(stage="9",quote="可以开始：投板资料")
+        self.data("ledger",{"entries":[row]})
+        delegated(False)
 
     def test_fab(self):
         spec={"stackup":[1,2],"components":{"J1":{"bom_exclude":True},
@@ -1001,14 +988,20 @@ class Checks(unittest.TestCase):
 class Repository(unittest.TestCase):
     def test_links_and_stage_gates(self):
         # Do not descend into vendor worktrees to discover project documentation.
+        skill_files=[]
         for base,dirs,names in os.walk(ROOT):
             dirs[:]=[d for d in dirs if d not in ("official",".git")]
             for name in names:
                 if name.endswith(".md"):
                     md=Path(base)/name
+                    if name=="SKILL.md":
+                        skill_files.append(md)
+                    for line in md.read_text(encoding="utf8").splitlines():
+                        self.assertLessEqual(len(line),350,str(md))
                     for href in re.findall(r"\]\(([^)]+)\)",md.read_text(encoding="utf8")):
                         if "://" not in href:
                             self.assertTrue((md.parent/href.split("#")[0]).exists(),(md,href))
+        self.assertEqual(skill_files,[ROOT/"SKILL.md"])
         spec=importlib.util.spec_from_file_location("verify",SCRIPT)
         mod=importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)

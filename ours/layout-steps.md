@@ -2,15 +2,15 @@
 
 ## 第 6 步 · 板框与机械锁定
 
-即便接手现成原理图或 PCB，也须通过选择框确认并记录层叠与工艺，禁止静默沿用默认两层。列出 2/4/6 层候选、自顶向下各铜层用途（四层示例 Top Signal / GND / PWR-Signal / Bottom Signal）、适用压合编号（如 JLC04161H-7628 或 3313）、板厚（1.6/1.0/0.8 mm）与内外铜厚（1/2 oz）。按常规或精密档核定最小线宽、线距、过孔成品孔径与外径；非树脂塞孔电镀工艺默认禁止普通 SMD 盘中孔。按需确认阻抗压合、金手指斜切倒角与沉金、螺丝头外径和卡扣立体禁布、工艺边与拼板。
+即便接手现成原理图或 PCB，也须通过选择框确认并记录层叠与工艺，禁止静默沿用默认两层。列出 2/4/6 层候选、自顶向下各铜层用途（四层示例 Top Signal / GND / PWR-Signal / Bottom Signal）、适用压合编号（JLC04161H-7628 / 3313 为示例压合编号，以嘉立创当期下单页为准）、板厚（1.6/1.0/0.8 mm）与内外铜厚（1/2 oz）。按常规或精密档核定最小线宽、线距、过孔成品孔径与外径；非树脂塞孔电镀工艺默认禁止普通 SMD 盘中孔。按需确认阻抗压合、金手指斜切倒角与沉金、螺丝头外径和卡扣立体禁布、工艺边与拼板。
 
-获批后，铜层数不符时调用 eda.pcb_Layer.setTheNumberOfCopperLayers(n)。保存、真实重载，以 eda.pcb_Layer.getStackup() 或取证脚本核实层数、层 ID 与顺序并归档（注意 2→4/6 层升级后介质层可能与相邻内铜层共享同一 zIndex，只按铜层核严格递增顺序；无头 CLI 下 getAllPhysicalStackingConfigurations / overwriteCurrentPhysicalStackingConfiguration 可能返回空或 false，具体压合编号如 JLC04161H-7628 / 3313 绑定入规划单与制造规格并在可见窗口或下单 DFM 核定）。
+批准后按需调用 eda.pcb_Layer.setTheNumberOfCopperLayers(n)。保存并真实重载，读回铜层数量、ID 与顺序，归档并核实实际压合配置。见[SDK 已知硬坑](sdk-pitfalls.md)。
 
 开工句：`可以开始：板框机械`。
 
 1. 核实第 5 步签核网表与本工程输入。在工程外留干净备份及 SHA256。会话掉线、读回器件消失或乱移时立即停止并询问负责人。保留当前状态，禁止在坏状态硬补。未经负责人当轮明确同意，不得整版删除走线、过孔或铺铜，也不得用备份覆盖活工程或正在打开的文档。负责人当轮明确同意回退后，先将当前版另存到工程外新路径并记录 SHA256，再按同意的范围回退。
-2. 在同一工程调用 importChanges；先列方法、脚本全文和影响范围并获确认。处理同步弹窗，核对同步前后器件/网络计数（注意无头 CLI 调用 importChanges 未渲染确认弹窗时可能返回 true 但实际导入 0 器件；若读回器件数为 0，立即停下改用可见编辑器窗口点确认或 Bridge 同步，且首次同步默认器件常落在板框外待第 7 步归位）；禁止从 design.json 另建工程，严禁手改或删减 `.epcb2` 原始文本行（其中 `|||` 空载荷行为正常 CRDT 删除墓碑，一律以官方 SDK 读回为准）。立即按跨文档 uniqueId 对账回填真实位号，防 otherProperty 占位 C? 冲掉位号。真实重载后跑只读 netcheck.js。
-3. 正向优先原生 DXF 导入，DWG 可用 DWG 导入器，或用边框层（BoardOutline / Cutout）API。**多边形硬坑**：嘉立创 `MathPolygon` 的 `["R", x, y, w, h, ...]` 中 `(x, y)` 为**左上角**，在 `+Y` 向上画布中实际纵坐标区间为 **`[y - h, y]`**（误把左下角填进 `"R"` 会使板框/禁区/铺铜整体翻入负 Y 区，导致全部器件被自动布线器判在板外而 `0` 提交）；因此代码创建层 11 板框、`Keepout`、`REGION` 及 `POUR` 轮廓**一律采用显式 `'L'` 闭合顶点数组**（`[x0, y0, 'L', x1, y0, x1, y1, x0, y1, x0, y0]`），写后必须读回顶点包围盒核实与目标坐标区间一致。读回外框及设计指定的安装孔；若有贯穿挖空槽孔，核对各 Cutout 闭合且不重叠。禁布、限高、射频天线全层净空用 Keepout。第 6 步不用 G2PCB。
+2. 列出 importChanges 脚本与影响，获确认后在同一工程同步。比对器件与网络数量，按跨文档 uniqueId 对账位号，真实重载后运行 netcheck.js。零导入与原始记录处理见[SDK 已知硬坑](sdk-pitfalls.md)。
+3. 用原生 DXF/DWG 导入或边框层 API 建外框。按[SDK 已知硬坑](sdk-pitfalls.md)构造闭合轮廓并读回包围盒。核对安装孔及各贯穿槽孔闭合、互不重叠，用 Keepout 标明禁布、限高和天线净空。第 6 步不用 G2PCB。
 4. 锁结构连接器、按键与金手指，核 USB/TF 非对称开口朝板外。先单独设旋转角，再读回实时包围盒/具名焊盘按中心对齐，封装 anchor 可能偏离 bbox center。
 5. 若接口依赖斜切角、防呆槽或定位孔定向，将相应机械特征与接口触点视为同一刚体，同心同角旋转。画布朝向自由，同手册外形图和触点图可能相差 180°。区分派生封装内置镜像、顶底翻转与局部旋转顺序。用三个不共线具名焊盘/机械特征读回相对方位和手性。
 
@@ -24,7 +24,7 @@
 
 若第 7 步需改封装（含换派生镜像封装），须退回第 3 步库冻结并经第 5 步重审原理图。本步只摆器件，禁止写铜线、过孔、铺铜。第三次精读 Datasheet 的 Layout Guidelines 与 Layout Example 铜皮图，区分硬要求和示意方位。每个核心区逐级选择：
 
-1. 先搬成熟板相对摆位，执行[一次快照、分两步搬](../reuse/SKILL.md)的第一步。依手册筛掉 Cin 远、FB 穿电感底的布局。按引脚连接拓扑匹配器件；同型号不同封装后缀不能硬搬，四层内电层方案到两层降为只搬摆位。仅换阻值可不动位置；电感、电容换大封装须外推并重查回路。
+1. 先搬成熟板相对摆位，执行[一次快照、分两步搬](../reuse/module-reuse.md)的第一步。依手册筛掉 Cin 远、FB 穿电感底的布局。按引脚连接拓扑匹配器件；同型号不同封装后缀不能硬搬，四层内电层方案到两层降为只搬摆位。仅换阻值可不动位置；电感、电容换大封装须外推并重查回路。
 2. 无合适参考才照原厂 Layout Example 方位摆。
 3. 剩余空白可用 PCB器件分组器按原理图矩形框分堆（扩展失效可回看公开源码的分组规则），PCB自动化工具辅助单模块布局或导入导出。eext-batch-place-components 只适用无网表机械孔/测试点阵列，严禁重放带网表器件。每颗去耦/晶振电容落实 member pad → owner pad，贴对应物理电源/时钟脚，防同网多脚吸偏。
 
@@ -38,31 +38,47 @@
 3. 手布与自动布线。列出先手布并 primitiveLock 的敏感短线、电源主干和 GND 孔，以及 pcb_Document.startAutoRouting 的 RoutingNets 白名单与 ignoreNets。
 4. 基线绑定。记录签核网表、锁定位姿、已确认层叠、线宽与孔径下限。把 expected_stackup、allowed_sides、allowed_copper_layers、min_width_mil、min_via_diameter_mm 和 min_via_hole_mm 写入取证输入 constraints；按路径设置 allowed_layers，完工后运行 check-placement 与 check-copper。
 
-规划 JSON 必填 fanout_and_vias、corridors_and_return.gnd_return_corridor、routing_split（locked_nets、auto_routing_whitelist、ignore_nets）、baseline（enet_sha256、placement_sha256，可附 project_sha256）及 constraints（expected_stackup、allowed_sides、allowed_copper_layers、min_width_mil、min_via_diameter_mm、min_via_hole_mm）。
+规划单 JSON 字段、三项基线与约束的校验见[审批规范](review.md)。
 
 负责人看过方案后用选择框点选“确认布线规划单，可以开始：布线”。若提前收到“可以开始：布线”，仍须先补交并明确确认规划，之后才可写第一颗孔、第一条线或下发自动布线。
 
 ## 第 8 步 · 规则驱动布线 + 铺铜 + DRC
 
-开工选项正文只能使用本步固定肯定模板。例如第 6 步“确认层叠与制板工艺方案，可以开始：板框机械”，第 8 步“确认布线规划单，可以开始：布线”或“确认四段式布线规划单，可以开始：布线”。仅可添加选项序号与推荐标记；推荐理由放在选项说明中。“确认收到”“稍后决定”、自由改写及第 8 步裸开工句均会被拒绝。
-
-第 8 步开工及返修台账的 input 同时记录 project-sha256、enet-sha256、routing-plan-sha256。运行 check-approval --stage 8 时传 --routing-plan（或将规划单作为 --input-file）、--enet-file 和 --placement-baseline。工具实算文件摘要，对照规划单绑定的网表、锁定位姿、层叠、贴装面及线宽和孔径约束。规划单、网表或位姿任一换版，须重新授权。
+开工、委托与返修的批准模板及输入绑定见[审批规范](review.md)。
 
 开工句：`可以开始：布线`。
 
 布局锁定后 Agent 禁止移动、旋转、翻面、换封装改朝向，禁止改板框、层数、连接器。确需微调由负责人在编辑器亲手移动，Agent 重读位姿和焊盘，记录新基线再续布。任何自动改板或重灌前列人工走线、过孔、铺铜；将删改时先出影响清单、脚本全文并获确认。出错或检查不过时，保留已经写入的走线、过孔和铺铜，停下来问负责人。未经负责人当轮明确同意，不得整版删除走线、过孔或铺铜，也不得用备份覆盖活工程或正在打开的文档。负责人当轮明确同意回退后，先将当前版另存到工程外新路径并记录 SHA256，再按同意的范围回退。
 
+### 硬熔断与三选一出口
+
+- 原生路由连续两次提交零导线，或同一作业连续至少十轮可达率停滞震荡而取消时，立即停止。
+- 单轮返修写铜或探测几何超过五次 invoke，且 No Connection 与 Clearance 总数未单调下降时，立即停止。保留日志和已提交几何，指出具体主干或过孔净距瓶颈。
+- 用选择框列出三个出口，由负责人决定。
+  1. 解锁并重排指定的阻塞主干，腾出走廊。
+  2. 返回第 6 步评估四层板，重新批准层叠。
+  3. 在工程外同基线副本运行 getDsnFile → FreeRouting → importAutoRouteSesFile。核对板框、槽孔、禁区、规则和保护对象后，再决定是否用于活工程。
+
 ### 布线顺序（依次执行）
 
 1. **规则与禁区**。用 PCB_Drc 或 eext-design-rule-generator 设普通线宽、分支/主干电源加粗线宽、安全间距、差分对与等长组。细间距引脚区若相邻焊盘净距小于常规线宽加两倍安全间距，按实际焊盘宽度与净距核定局部缩颈线宽及指定出口范围；整板过孔规格 ≤3 种。晶振正下方和天线区按层设 Keepout。若板内存在机械挖空槽孔（Cutout），路由器或外部导出可能遗漏内轮廓。在每个启用铜层对整个挖空孔域设置禁区，默认全禁；仅在结构设计允许器件跨槽安装时，按需设为仅禁导线与过孔。保存重载，核对规则；有槽孔时逐层比对禁区与闭合孔域。
 2. **迁移成熟铜**。仅迁一级复用模块。按主芯片最终位姿和支路两端实测焊盘核对实例、网络与层，迁功率 Region、主干粗线、过孔阵列和 Pour 完整轮廓（含内孔、避让挖空）。截断、越界、碰撞或无法识别的对象参考重画。重灌后核原生 DRC 与预期电源焊盘实际连通，核对无碰撞后立即 primitiveLock。
-规则读取 getCurrentRuleConfiguration() 返回 {name, config}；修改毫米值后调用 overwriteCurrentRuleConfiguration(current.config)，断言返回 true 并重读核对。checkDetailed() 的 minDistance/clearance 每单位为 0.254 mm（10 mil）。创建禁区先按 regionName 查重，创建短桩和地孔先按坐标容差查重。
+   - 规则写回与单位换算见[SDK 已知硬坑](sdk-pitfalls.md)。创建禁区按 regionName 查重，短桩及地孔按坐标容差查重。
 
 3. **高频与敏感短线**。晶振最短直连，外圈顶层 GND 包地线加过孔环，环内顶层禁铺铜、正下方底层禁走线。高速差分同层成对等距，射频与差分尽量少换层；可配差分对助手、一键等长。DC-DC 的 FB 采样避开电感底和 SW 噪声铜皮，单点引回输出电容端。画完即锁。
 4. **电源主干与功率环**。用局部实心 Region 或粗短线缩小大电流环路；无参考的电源脚可配 PCB自动化工具局部铺铜。供电路径先经过滤波/去耦电容焊盘，再进芯片电源脚。画完即锁。
 5. **GND 短回流**。按手册与实际层叠给核心地脚、去耦地脚提供短回流；从焊盘电气中心 (pad.x, pad.y) 沿长轴拉短桩，就近打 dog-bone 孔接地平面，禁止长地线。同层宽实铜短接可靠、允许共孔或紧邻板边或槽孔无法合法下孔时，逐脚记录实际连接方案；禁止违章硬塞。应打地孔在自动布线前写入并 primitiveLock。
-6. **普通 IO 与控制线**。第 8 步获批、规则读回、关键铜与应打的 GND 地孔已写入并 primitiveLock 后，先跑 `check-copper --pre-autoroute` 确认信号层零整板铺铜（非 GND 普通网全部布通前，严禁提前铺设信号层全板 `POUR` 堵死细间距扇出出口）。普通信号唯一默认原生接口为 `pcb_Document.startAutoRouting`，无需额外点名。同步 autoRouting 有 900 s 硬上限，超时或失败不提交中间几何。显式传普通网白名单 `RoutingNets`、`existingPrimitiveMode: 'keep'`、`cornerStyle: 0`（45°）、`optimization: 1`（优先布通率）及实际启用铜层；`ignoreNets` 排除 GND 和整网已完成锁定的关键网。仅锁了扇出短桩、余段待布的普通网仍入白名单，路由后比对短桩。密集双面板尽量相邻层正交。启动前记录工程、板文档、参数和受保护铜基线，启动后记录 jobId。迭代中布通率未满可继续；调用方超时沿原 jobId 续查 getAutoJobStatus / getAutoJobLog，禁止盲目重启。终态仍有未通目标网才按未布通停下。失败或异常时保留日志、最后迭代摘要及已提交画布；partial 缺失或状态不明时先新鲜读回再报告。keep 只承诺保留导线和过孔，另核既有铺铜区、板框与槽孔边界（若有）及锁标志无差异。**硬熔断与标准三选一出口**：一旦 `startAutoRouting` 连续 **2 次** `0` 导线提交（或同一路由作业连续 **≥10 轮**迭代可达率停滞震荡未收敛而取消），或单轮 `repair` 内写铜/几何探测 `invoke` 累计超过 **5 次** 仍未使 `No Connection + Clearance` 单调下降，**强制立即停机**（优先级高于上游任何“不要停/归零再交”指令），指明具体阻塞的已锁电源主干或过孔净距瓶颈，并用选择框提交三选一决策：**① 解锁并重排指定阻塞电源/主干线腾出走廊；② 退回第 6 步升 4 层板（如 `JLC04161H-7628` 或 `3313`）；③ 点名在工程外同基线副本运行 `getDsnFile → FreeRouting → importAutoRouteSesFile`**（SES 导入无增量或护锁参数，首次使用须先在工程外副本核实板框、槽孔、禁区、规则及受保护对象无差异，结果不明禁止写活板）。无头 eda.js route / pour 须单独点名。
-7. **整板铺地与修尾**。原生 `startAutoRouting`（即便 `cornerStyle: 0`）写回的走线存在三处已知特征：① 线宽存在约 `0.02 mil` 内部网格量化偏差（如 `6 mil` 读回 `5.98 mil`）；② 生成走线/过孔的网名可能被转为全大写（如 `nRESET → NRESET`，脚本比对网络须大小写不敏感）；③ 焊盘出口附近仍可能偶发两段式 `90°` 直角拐点。因此在整板铺铜前先跑 `check-copper` 定位全部遗留 `90°` `angle_issues`，对未锁定的直角拐点做局部 `45°` 斜切倒角（或用 `Easy_EDA_PCB_Beautify` 修尾）。仅在普通信号布通且直角清零后，再用显式 `'L'` 闭合顶点轮廓铺顶/底层 GND 并重灌（禁用 `"R"` 简写防负 Y 偏移）；局部 `repair` 增改走线或过孔后，若板上已有 `POUR`，**必须先重灌全部已有铺铜再读取 `Safe Spacing` DRC**，严禁拿未重灌旧铜皮重叠产生的间距报错去删新走线。核各扇出地孔间距、层跨及实际接上目标地铜，消除悬空孤孔与未灌满的空铺铜壳；清孤岛死铜和尖角碎铜，补缝合地孔前校验走线、全部贴片及通孔焊盘、板边与槽孔净距。重灌后确认填充非空且 GND 的 No Connection 为零；保存重载后用 via-bond 核查底部裸露散热焊盘（EPAD）内嵌孔（若有），必要时重绑网络。加原生泪滴，完成后重载复核间距、线长与 DRC。silk-plan 避开焊盘和阻焊窗，消除叠字、核底层镜像。最终保存并真实重载，按实际线宽、过孔外径及规则净距核实导线与过孔满足板边净距，且对板内槽孔（若有）的整个孔域零侵入。若启用缩颈，核实仅作用于指定焊盘出口且已恢复主线宽。核对目标端点连通、受保护对象无差异。逐项核实原生 DRC passed:true、未布通飞线 =0、check-placement 零违规与基线无超差漂移（≤0.006 mm、≤0.1°）、check-copper 实测指定线长、连续参考面且零未灌满铺铜壳。经负责人同意可将验证通过的模块沉淀入私房 CBB。双面低速混布板无内电层且需跨槽时，须按路径显式豁免并披露理由。
+6. **普通 IO 与控制线**
+   - 先锁关键铜与地孔，运行 check-copper --pre-autoroute 确认信号层无整板铺铜。普通网布通前保持扇出出口畅通。
+   - 默认调用 pcb_Document.startAutoRouting。传 RoutingNets 白名单、实际铜层、existingPrimitiveMode: 'keep'、cornerStyle: 0 和 optimization: 1。ignoreNets 排除 GND 及整网已锁定的网络。只有扇出短桩的普通网仍列入白名单，布后比对短桩。
+   - 记录工程、板文档、参数、保护铜基线及 jobId。同步 autoRouting 上限 900 秒；超时沿原 jobId 查询状态和日志。保留最后迭代和画布读回，按终态报告未通目标网。
+   - 密集双面板宜相邻层正交。keep 仅覆盖导线与过孔，另核铺铜、板框、槽孔及锁标志。无头 eda.js route / pour 须单独点名。
+7. **整板铺地与修尾**
+   - 铺铜前用 check-copper 定位 angle_issues，清理未锁定直角。量化、网名及倒角见[SDK 已知硬坑](sdk-pitfalls.md)。普通网布通后铺顶底 GND。
+   - 返修后先重灌所有已有铺铜，再读 Safe Spacing。清孤岛和尖角，检查扇出地孔、层跨和目标地铜连通。补缝合孔前校验走线、全部焊盘、板边及槽孔净距。
+   - 确认填充非空且 GND 无 No Connection。保存重载，用 via-bond 核 EPAD 内嵌孔并按需重绑。加泪滴，复核间距、线长、DRC。用 silk-plan 检查丝印避让、叠字与底层镜像。
+   - 核目标端点连通、保护对象无差异、导线及过孔满足板边与槽孔净距，缩颈只在指定出口。原生 DRC 通过、飞线清零；check-placement 无违规，位姿漂移 ≤0.006 mm、≤0.1°。
+   - check-copper 核实线长、连续参考面及填充。双面低速混布板无内电层且需跨槽时，按路径显式豁免并披露理由。负责人同意后可将验证通过的模块归入私房 CBB。
 
 ### 走线形态与焊盘进出
 
@@ -74,7 +90,7 @@
 
 ### 底层 API 与路由器分工
 
-pcb_PrimitiveLine / pcb_PrimitiveArc 仅用于搬已知坐标的参考铜、1～2 mm 扇出短桩/缩颈并接地孔、或 ≤2 个拐点且长度 ≤3 mm 的无遮挡超短敏感直连。**严禁模型心算长距离多拐点绕障坐标，更严禁在临时 JS/Python 脚本中自行编写 BFS、A\*、迷宫寻路或网格坐标扫描布线逻辑**；普通信号一律交第 6 项的路由器处理，原生路由器交空即按第 6 项硬熔断并弹出三选一出口。
+pcb_PrimitiveLine / pcb_PrimitiveArc 仅用于搬已知坐标的参考铜、1～2 mm 扇出短桩/缩颈并接地孔、或 ≤2 个拐点且长度 ≤3 mm 的无遮挡超短敏感直连。**严禁模型心算长距离多拐点绕障坐标，更严禁在临时 JS/Python 脚本中自行编写 BFS、A\*、迷宫寻路或网格坐标扫描布线逻辑**；普通信号一律交第 6 项的路由器处理，原生路由器交空即按本步硬熔断并弹出三选一出口。
 
 **请确认 PCB**。
 
@@ -85,7 +101,8 @@ pcb_PrimitiveLine / pcb_PrimitiveArc 仅用于搬已知坐标的参考铜、1～
 开工句：`可以开始：投板资料`。
 
 1. 保存、真实重载与新鲜读回后，原生导出 gerber.zip、bom.csv、cpl.csv 到工程外交付目录。也可由负责人用 PCB Delivery Export；手焊样机可选 Interactive Html Bom。
-2. 用[只读制造导出脚本](scripts/export_fab_assets.js)读取 Gerber、BOM、CPL 与画布原点。BOM/CPL 须显式指定 fileType='csv'，CPL 单位选 mm；省略格式会得到 XLSX。真实投板在 spec 开启 require_outline_and_drill，核 .gko/.gm1 与 .drl；确无钻孔才设 allow_no_drill。必跑 check-fab，以同版叠层和焊盘规格核每层实际 D01/D03/G36 图形、各面 GTP/GBP 开口数 ≥ 应贴 SMD 焊盘数、BOM/CPL、DNP/MPN/LCSC、顶底面、中心坐标偏差 ≤0.01 mm（兼容嘉立创内部 0.1 mil = 2.54 µm 量化网格）及极性件 pin1_rotation；spec 坐标原点、单位及底面器件 pin1_rotation 角度约定须与导出的 CPL 表一致。刻意空铜层须传 --allow-empty-copper 层号与 --empty-reason 理由。按需输出 cpl.clean.csv，保留原始表，以 --out-report 显式指定工程外 verification.json。
+2. 用[只读制造导出脚本](scripts/export_fab_assets.js)读取 Gerber、BOM、CPL 与画布原点。导出格式与单位见[SDK 已知硬坑](sdk-pitfalls.md)。真实投板在 spec 开启 require_outline_and_drill，核 .gko/.gm1 与 .drl；确无钻孔才设 allow_no_drill。
+  必跑 check-fab，以同版叠层和焊盘规格核每层实际 D01/D03/G36 图形、各面 GTP/GBP 开口数 ≥ 应贴 SMD 焊盘数、BOM/CPL、DNP/MPN/LCSC、顶底面、中心坐标偏差 ≤0.01 mm（兼容嘉立创内部 0.1 mil = 2.54 µm 量化网格）及极性件 pin1_rotation；spec 坐标原点、单位及底面器件 pin1_rotation 角度约定须与导出的 CPL 表一致。刻意空铜层须传 --allow-empty-copper 层号与 --empty-reason 理由。按需输出 cpl.clean.csv，保留原始表，以 --out-report 显式指定工程外 verification.json。
 3. 负责人运行嘉立创下单检查（18 项制板、7 项 SMT、同网焊盘间距），顶部「设计 → 检查 DFM」推送本机已安装的嘉立创 DFM 客户端，核真实 3D 贴片极性对位图和板厂 CAM。记录版本、未决项与负责人结论。
 
 按[制造分级](review.md)给出本次证据支持的结论。**请确认制造文件**。
