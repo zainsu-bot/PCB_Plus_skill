@@ -38,7 +38,7 @@
 - 每条 7step-v2 记录必填 approver，真人填写 user；代理标识使用 delegate: 加线程 ID，ID 仅含 ASCII 字母、数字、下划线、点、冒号或连字符。quote 逐字保存当轮确认选项。
 - 真人或外部测试启动器预先提供 --delegation-file，执行 Agent 严禁创建或修改该文件。普通文件须位于工程目录之外，并与台账及全部输入物理独立。
 - 委托 JSON 的 workflow 为 7step-v2，project 为工程绝对路径，delegate 精确匹配 approver。allowed_stages 为第 3–8 步字符串列表，含第 8 步须给布尔 allow_copper_routing: true。
-- issued_at、expires_at 使用带时区 ISO 时间，最长 24 小时；签发记录与当前放行时间均须在有效期。max_entries 为 1–30，同工程同代理有效记录总数受此上限约束。quote 填真人明确委托的单行原话。
+- issued_at、expires_at 使用带时区 ISO 时间，最长 24 小时；签发记录与当前放行时间均须在有效期。max_entries 为 1–30，本委托时间窗内同工程同代理有效记录总数受此上限约束。quote 填真人明确委托的单行原话。
 - check-approval 核验记录与委托文件的字段、时间窗及摘要一致性，无法从密码学上鉴别写入者身份。真人与代理的区分依靠宿主的 not the user 标记和如实记账。
 - 执行 Agent 禁止自建委托文件。整版删铜、备份覆盖活工程及最终 DFM 放行须真人当轮直发。这些流程约束依靠宿主与执行者落实；核验器对第 9 步强制检查 approver 等于 user。
 - 成功回执记录 approver，代批附 delegation_path、delegation_sha256。上下文压缩后仍须重验授权文件。
@@ -86,3 +86,11 @@ check-netlist 仅收含 components 或 parts 的 JSON 网表；跨网双端电�
 未决：受阻网络、位置、备选方案与负责人决定
 结论及本步收尾语：
 ```
+
+
+### 跨天返修与历史台账迁移
+
+- 保存开工时的原始委托文件与核验回执。返修传 `--historical-delegation-file` 指向该归档文件，按开工时间、工程、代理、步骤与窗口额度回查；当次代理返修另传有效的 `--delegation-file`。真人返修可只传归档委托。
+- 单文件工程的外置台账和委托文件须放在工程文件父目录之外；目录工程则放在工程树之外。
+- v1.2.0 起，同名 `7step-v2` 协议要求显式 approver 和结构化返修口令。历史台账只读留档，使用对应旧版核验器复核历史结论。新操作另建外置台账，按现行模板重新确认开工，绑定当轮工程、输入摘要和来源。
+- 禁止批量补写 user、替历史自由文本补造点选记录或覆盖原件。动作说明写肯定句；“禁止……”子句会被拒绝。修改板框使用 outline 目标，修改铺铜使用 pour 目标。

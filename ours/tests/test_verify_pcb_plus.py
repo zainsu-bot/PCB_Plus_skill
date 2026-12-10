@@ -16,6 +16,9 @@ import unittest
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "ours/scripts"))
+from sync_official import official_dir
+OFFICIAL = official_dir()
 SCRIPT = ROOT / "ours/scripts/verify_pcb_plus.py"
 
 
@@ -31,7 +34,8 @@ class Checks(unittest.TestCase):
         self.root = Path(self.tmp.name)
 
     def data(self,name,value):
-        path = self.root / name
+        path = (self.root / "project" if name.endswith((".eprj2",".eprj3")) else self.root) / name
+        path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps(value),encoding="utf8")
         return path
 
@@ -326,7 +330,7 @@ class Checks(unittest.TestCase):
         self.cli("check-netlist",False,netlist=path)
 
     def test_official_ne555_and_zero_ohm(self):
-        fixture=ROOT/"official/easyeda-schematic-review-skill/tests/fixtures/projects/ne555.enet"
+        fixture=OFFICIAL/"easyeda-schematic-review-skill/tests/fixtures/projects/ne555.enet"
         self.assertIn(["single_pin_net","OUT"],self.cli("check-netlist",False,netlist=fixture)["issues"])
         pins={"1":{"number":"1","net":"TP_A"},"2":{"number":"2","net":"TEST_B"}}
         for value in ("0R","0Ω","0","0.0","0.0R","0欧","0欧姆","0 ohm","0 ohms"):
@@ -413,7 +417,7 @@ class Checks(unittest.TestCase):
             },
         })
         self.cli("check-netlist", False, netlist=cur_good, reference_netlist=ref_net)
-        self.cli("check-netlist", True, netlist=cur_good, reference_netlist=ref_net, allow_reference_diff="RST_N:GND")
+        self.cli("check-netlist", True, netlist=cur_good, reference_netlist=ref_net, allow_reference_diff="RST_N:GND,LEGACY_IO:GND")
         # Excess duplicate passive on preserved net pair must also trigger reference_passive_mismatch
         cur_excess = self.data("cur_excess.enet", {
             "parts": {
@@ -430,7 +434,7 @@ class Checks(unittest.TestCase):
             },
         })
         res_ex = self.cli("check-netlist", False, netlist=cur_excess, reference_netlist=ref_net)
-        self.assertEqual([r[1] for r in res_ex["issues"]], [["GND", "VDD"]])
+        self.assertEqual([r[1] for r in res_ex["issues"] if r[0]=="reference_passive_mismatch"], [["GND", "VDD"]])
 
     def test_pre_autoroute_and_unpoured_copper(self):
         base = {
@@ -617,6 +621,22 @@ class Checks(unittest.TestCase):
         self.assertEqual(board["origin"],{"x":3,"y":4})
         self.cli("check-placement",current=self.data("export",board))
         self.cli("check-copper",board=self.data("export",board))
+        arc = "object({Layer:1,StartX:75,StartY:0,EndX:100,EndY:25,ArcAngle:90,LineWidth:4,Net:'A',PrimitiveId:'arc'})"
+        for spec,shape in (("['OVAL',60,24]","oval"),("['NGON',30,6]","ngon"),
+                           ("['RECT',30,20,5]","rect"),("['ELLIPSE',30,20]","ellipse"),
+                           ("['POLYGON',[0,0,'L',10,0,10,10,0,0]]","polygon")):
+            source = mock.replace("['RECT',30,30]",spec).replace("pcb_PrimitiveArc:api()","pcb_PrimitiveArc:api("+arc+")")
+            curved = json.loads(subprocess.check_output(["node","-e",source,str(script)]))
+            self.assertEqual(curved["pads"][0]["shape"],shape)
+            self.assertGreater(len(curved["lines"]),1)
+            self.cli("check-placement",current=self.data("shape",curved))
+            self.cli("check-copper",board=self.data("shape",curved))
+        outline_mock = mock.replace("['R',0,100,200,200,0,1]",
+                                    "[0,100,'L',180,100,'ARC',-90,200,80,'L',200,-100,0,-100,0,100]")
+        rounded = json.loads(subprocess.check_output(["node","-e",outline_mock,str(script)]))
+        self.assertGreater(len(rounded["outline"]),6)
+        self.assertEqual(rounded["outline"][0],rounded["outline"][-1])
+        self.cli("check-placement",current=self.data("rounded",rounded))
         # Physical copper layer order error (Bottom layerId:2 having lower zIndex than Top layerId:1) must throw
         bad_mock = mock.replace("{kind:'copper',layerId:2,zIndex:9000}", "{kind:'copper',layerId:2,zIndex:999}")
         bad_run = subprocess.run(["node","-e",bad_mock,str(script)], capture_output=True, text=True)
@@ -699,6 +719,29 @@ class Checks(unittest.TestCase):
         self.assertEqual(report["cutout_issues"],[["line",0],["via",0]])
         self.assertEqual(report["angle_issues"][0][1],90)
 
+    def test_slot_overlap_and_board_edge(self):
+        pad=dict(ref="U1",layer=1,number="1",net="A",shape="oval",width_mm=2,height_mm=1,x_mm=1.27,y_mm=1.27)
+        board=dict(components={"U1":{}},pads=[pad,dict(pad,ref="C1",net="B")],
+                   outline=[[0,0],[100,0],[100,100],[0,100]],cutouts_mil=[[[45,45],[55,45],[55,55],[45,55]]],
+                   vias=[dict(x_mm=3,y_mm=1,diameter_mm=.4)],lines=[dict(start=[10,10],end=[101,10],width_mil=2,net="A",layer=1)])
+        for cmd,key,field in (("check-placement","current","issues"),("check-copper","board","constraint_issues")):
+            result=self.cli(cmd,False,**{key:self.data("geometry",board)})
+            self.assertEqual({r[0] for r in result[field]},{"pad_in_cutout","pad_overlap","via_outside_outline","line_outside_outline"})
+        self.assertFalse(verify.pad_overlap(pad,2.25,1.74,0))
+        pad["rotation"]=90
+        self.assertTrue(verify.pad_overlap(pad,1.27,2.2,0))
+
+    def test_reference_rail_mapping(self):
+        parts={"C1":{"Value":"1uF"}}
+        ref=self.data("ref",dict(parts=parts,nets={"+3V3":["U1.1","C1.1"],"GND":["U1.2","C1.2"]}))
+        current=self.data("cur",dict(parts=parts,nets={"VCC_3V3":["U1.1","C1.1"],"GND":["U1.2","C1.2"]}))
+        opts=dict(netlist=current,reference_netlist=ref)
+        self.assertEqual(self.cli("check-netlist",False,**opts)["unmatched_reference_pairs"],[["+3V3","GND"]])
+        opts["reference_net_map"]=self.data("map",{"+3V3":"VCC_3V3"})
+        self.cli("check-netlist",True,**opts)
+        self.data("cur",dict(parts={},nets={"VCC_3V3":["U1.1","U2.1"],"GND":["U1.2","U2.2"]}))
+        self.assertEqual(self.cli("check-netlist",False,**opts)["issues"][0][0],"reference_passive_mismatch")
+
     def test_outline_drill(self):
         with ZipFile(self.root/"outline.zip","w") as archive:
             spec=dict(stackup=[],components={})
@@ -716,6 +759,12 @@ class Checks(unittest.TestCase):
         ledger=project/"ledger.json"
         ledger.write_text('{"entries":[]}')
         res=self.cli("check-approval",False,project=project,stage=3,input_file=ledger,approvals=ledger)
+        self.assertIn("inside project",res["error"])
+
+        file_project=self.data("single.eprj2",{})
+        sibling=file_project.with_name("approvals.json")
+        sibling.write_bytes(ledger.read_bytes())
+        res=self.cli("check-approval",False,project=file_project,stage=3,input_file=file_project,approvals=sibling)
         self.assertIn("inside project",res["error"])
 
     def test_placement_constraints(self):
@@ -904,7 +953,8 @@ class Checks(unittest.TestCase):
                 (["U1"], "不要修改 U1", False), (["U1"], "暂缓", False),
                 (["U1"], "补布 u1.2 未通网络", True), (["U1.1"], "连接 U1.2", False),
                 (["U1.1"], "修复 U1.1 未连焊盘", True), (["TP1"], "检查未灌区域", True),
-                (["TP1"], "尚未批准", False)):
+                (["TP1"], "尚未批准", False), (["U1"],"调整 ＲＮ１",False), (["U1"],"别移动 U1",False),
+                (["U1"],"修改板框",False), (["pour"],"重做铺铜",True), (["U1"],"铺铜",False), (["U1"],"将板框扩大",False)):
             with self.subTest(action=action):
                 quote = "确认局部返修 ["+", ".join(targets)+"]："+action
                 repair = dict(start, kind="repair", targets=targets, quote=quote, at="2026-01-01T01:00:00Z")
@@ -937,11 +987,33 @@ class Checks(unittest.TestCase):
         delegated(False,expires_at=(now-timedelta(minutes=1)).isoformat())
         delegated(False,allowed_stages=["6","8"])
         delegated(False,allowed_stages=["6","9"])
+        old = dict(row,at=(now-timedelta(days=2)).isoformat())
+        self.data("ledger",{"entries":[old,row]})
+        delegated(True)
+        expired=self.data("archived",dict(grant,issued_at=(now-timedelta(days=2,hours=1)).isoformat(),
+                                         expires_at=(now-timedelta(days=1,hours=23)).isoformat()))
+        quote="确认局部返修 [U1]：移动 U1"
+        project.write_bytes(b"updated board")
+        repair=dict(row,approver="user",kind="repair",targets=["U1"],quote=quote,
+                    input="project-sha256:"+hashlib.sha256(project.read_bytes()).hexdigest())
+        self.data("ledger",{"entries":[old,repair]})
+        check(False,repair_quote=quote)
+        self.assertEqual(check(True,repair_quote=quote,historical_delegation_file=expired)["approver"],"user")
+        check(False,historical_delegation_file=expired)
+        project.write_bytes(b"board")
+        self.data("ledger",{"entries":[old]})
+        check(False,delegation_file=expired)
         self.data("ledger",{"entries":[row,row]})
         delegated(False)
         row.update(stage="9",quote="可以开始：投板资料")
         self.data("ledger",{"entries":[row]})
         delegated(False)
+
+    def test_custom_cpl_and_trailing_comma(self):
+        cpl='位号,Custom,Layer,Rotation,Mid X,Mid Y\nwrong,"J1,",top,0,0,0\nwrong,U1,top,0,0,0\n'
+        result=verify.placement_export(cpl,{"J1"},{"ref":"Custom"})
+        self.assertNotIn("J1",result)
+        self.assertIn("U1",result)
 
     def test_fab(self):
         spec={"stackup":[1,2],"components":{"J1":{"bom_exclude":True},
@@ -1015,7 +1087,7 @@ class Repository(unittest.TestCase):
         # Do not descend into vendor worktrees to discover project documentation.
         skill_files=[]
         for base,dirs,names in os.walk(ROOT):
-            dirs[:]=[d for d in dirs if d not in ("official",".git")]
+            dirs[:]=[d for d in dirs if d != ".git"]
             for name in names:
                 if name.endswith(".md"):
                     md=Path(base)/name
@@ -1077,7 +1149,7 @@ class Repository(unittest.TestCase):
                 self.assertIsNone(pattern.search(path.read_bytes()),str(path))
 
     def git(self,name,*args):
-        return subprocess.check_output(["git","--no-optional-locks","-C",str(ROOT/"official"/name),*args],
+        return subprocess.check_output(["git","--no-optional-locks","-C",str(OFFICIAL/name),*args],
                                        text=True).rstrip()
 
     def test_sync_official_check(self):
@@ -1090,7 +1162,7 @@ class Repository(unittest.TestCase):
 
     def test_official_heads(self):
         locks=verify.parse_lock((ROOT/"ours/official.lock").read_bytes())
-        repos={p.name for p in (ROOT/"official").iterdir() if (p/".git").exists()}
+        repos={p.name for p in OFFICIAL.iterdir() if (p/".git").exists()}
         self.assertEqual(len(locks),10)
         self.assertEqual(repos,set(locks))
         for name,commit in locks.items():

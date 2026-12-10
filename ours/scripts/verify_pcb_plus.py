@@ -89,8 +89,8 @@ STAGE_START_QUOTES = {
     "9": {"可以开始：投板资料", "确认当前 PCB，可以开始：投板资料"},
 }
 REFUSAL = re.compile(r"不同意|不批准|不放行|不授权|暂缓|暂不|拒绝|否决|取消返修|停止返修|待定|延后|稍后|待议|再议|观望|确认收到|仅收到")
-ACTION_REFUSAL = re.compile(r"[不勿禁拒否暂缓]|未(?!通|连|灌)|取消|停止|待定|延后|稍后|待议|再议|再看|考虑|观望|收到")
-DESIGNATOR = re.compile(r"(?<![A-Za-z0-9_.])(?:IC|LED|CON|CN|SW|TP|FB|[URCLDQJYXFK])\d+(?:\.\d+)?(?![A-Za-z0-9_.])",
+ACTION_REFUSAL = re.compile(r"[不勿禁拒否暂缓别免莫]|未(?!通|连|灌)|取消|停止|待定|延后|稍后|待议|再议|再看|考虑|观望|收到")
+DESIGNATOR = re.compile(r"(?<![A-Za-z0-9_.])(?:IC|LED|CON|CN|SW|TP|FB|RN|BT|[URCLDQJYXFKHTP])\d+(?:\.\d+)?(?![A-Za-z0-9_.])",
                         re.ASCII | re.IGNORECASE)
 TARGET = re.compile(r"[A-Za-z0-9_.:/-]+")
 
@@ -105,13 +105,18 @@ def repair_targets_match(quote, targets):
     match = re.fullmatch(r"确认局部返修\s*\[([^\[\]]+)\]\s*[：:]\s*(.+)", UI_PREFIX.sub("",quote,count=1))
     if not match or not isinstance(targets,list):
         return False
-    action = match[2].strip()
-    if len(action)<2 or re.search(r"[\[\]?？]|可以开始：",action) or ACTION_REFUSAL.search(action):
+    action = unicodedata.normalize("NFKC",match[2]).strip()
+    if len(action)<2 or re.search(r"[\[\]?？]|可以开始:",action) or ACTION_REFUSAL.search(action):
         return False
     named = [t.strip() for t in re.split("[,，、]",match[1])]
     if not all(isinstance(t,str) and TARGET.fullmatch(t) for t in named+targets):
         return False
     expected = {t.lower() for t in targets}
+    # A placement landmark does not grant permission to edit the outline.
+    scoped_action = re.sub(r"(?:到|在|距|离)\s*板框(?=中心|边缘|内侧|外侧|附近|\s*\d)", "", action)
+    for noun,role in (("板框","outline"),("铺铜","pour"),("覆铜","pour")):
+        if noun in scoped_action and role not in expected:
+            return False
     for token in DESIGNATOR.findall(action):
         component = token.lower()
         if component not in expected and component.partition(".")[0] not in expected:
@@ -281,7 +286,6 @@ def read_delegation(filename, project, inputs):
     issued,expires = [datetime.fromisoformat(grant[k].replace("Z","+00:00")) for k in ("issued_at","expires_at")]
     require(issued.utcoffset() is not None and expires.utcoffset() is not None
             and timedelta(0)<expires-issued<=timedelta(days=1),"invalid delegation interval")
-    require(issued<=datetime.now(timezone.utc)<=expires,"delegation not currently valid")
     limit = grant["max_entries"]
     require(type(limit) is int and 1<=limit<=30,"invalid delegation limit")
     require(clean_line(grant["quote"]) and not REFUSAL.search(grant["quote"])
@@ -298,7 +302,7 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
     try:
         if external:
             project = Path(a.project).resolve()
-            require(not approvals_path.is_relative_to(project), "approval ledger inside project")
+            require(not approvals_path.is_relative_to(project if project.is_dir() else project.parent), "approval ledger inside project")
         raw = approvals_path.read_bytes()
         result["approvals_sha256"] = sha256(raw).hexdigest()
         lock_raw = lock_path.read_bytes()
@@ -332,9 +336,10 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
         starts, candidates = [], []
         entries = json.loads(raw)["entries"]
         require(isinstance(entries,list), "invalid ledger")
-        grant = None
-        if getattr(a,"delegation_file",None):
-            grant,issued,expires,receipt = read_delegation(a.delegation_file,project,[approvals_path,*evidence])
+        inputs = [approvals_path,*evidence]
+        current = read_delegation(a.delegation_file,project,inputs) if getattr(a,"delegation_file",None) else None
+        historical = (read_delegation(a.historical_delegation_file,project,inputs)
+                      if getattr(a,"historical_delegation_file",None) and a.repair_quote else None)
         validated = []
         for i,entry in enumerate(entries):
             try:
@@ -347,19 +352,36 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
                 continue
             if recorded==project:
                 validated.append((i,entry,at,hashes))
-        within_limit = grant and sum(entry["approver"]==grant["delegate"] for _,entry,_,_ in validated)<=grant["max_entries"]
+        def within_quota(record):
+            if record is None:
+                return None
+            grant,issued,expires,_ = record
+            count = sum(e["approver"]==grant["delegate"] and issued<=t<=expires for _,e,t,_ in validated)
+            return record if count<=grant["max_entries"] else None
+
+        def permits(record, actor, at):
+            if record is None:
+                return False
+            grant,issued,expires,_ = record
+            return actor==grant["delegate"] and a.stage in grant["allowed_stages"] and issued<=at<=expires
+
+        current,historical = within_quota(current),within_quota(historical)
+        now = datetime.now(timezone.utc)
         for i,entry,at,hashes in validated:
-            actor = entry["approver"]
-            if actor!="user" and not (within_limit and actor==grant["delegate"] and entry["stage"] in grant["allowed_stages"]
-                                      and issued<=at<=expires):
-                continue
             if entry["stage"]!=a.stage:
                 continue
+            actor = entry["approver"]
             kind = entry.get("kind","start")
+            live = actor=="user" or (permits(current,actor,at) and at<=now<=current[2])
+            past = kind=="start" and a.repair_quote and (permits(historical,actor,at) or permits(current,actor,at))
+            if not live and not past:
+                continue
             if kind=="start":
                 if placement and snapshots[plan]["baseline"].get("project_sha256",hashes["project-sha256"]) != hashes["project-sha256"]:
                     continue
                 starts.append((at,hashes))
+            if not live:
+                continue
             checked = verify_inputs(hashes,project,source,a.input_tag,enet,evidence,plan)
             if checked and placement:
                 checked["placement-baseline"]={"path":str(placement),"sha256":evidence[placement]}
@@ -372,7 +394,7 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
                     for start_at,start_hashes in starts):
                 return dict(result,ok=True,verified_inputs=checked,stage=a.stage,at=entry["at"],kind=entry.get("kind","start"),
                             targets=entry.get("targets",[]),approver=entry["approver"],
-                            **(receipt if entry["approver"]!="user" else {}))
+                            **(current[3] if entry["approver"]!="user" else {}))
         result["error"] = "no_matching_v2_approval"
     except (KeyError,ValueError,TypeError,OSError) as exc:
         result["error"] = str(exc)
@@ -493,14 +515,21 @@ def placement_export(raw, excluded, columns):
     delimiter="\t" if "\t" in raw.splitlines()[0] else ","
     reader=csv.DictReader(io.StringIO(raw),delimiter=delimiter)
     ref=(columns or {}).get("ref","Designator")
+    if ref not in reader.fieldnames and not (columns or {}).get("ref") and "位号" in reader.fieldnames:
+        ref = "位号"
     if ref not in reader.fieldnames:
         raise ValueError("unsupported pick-and-place designator column")
     out=io.StringIO()
     writer=csv.DictWriter(out,fieldnames=reader.fieldnames,delimiter=delimiter)
     writer.writeheader()
     for row in reader:
-        if row[ref].strip() not in excluded:
-            writer.writerow(row)
+        refs = re.findall(r"[^,;\s]+",row[ref])
+        kept = [r for r in refs if r not in excluded]
+        if refs and not kept:
+            continue
+        if kept != refs:
+            row[ref] = ",".join(kept)
+        writer.writerow(row)
     return out.getvalue()
 
 def verify(parts,bom,cpl,columns=None):
@@ -513,7 +542,7 @@ def verify(parts,bom,cpl,columns=None):
         rows=csv.DictReader(io.StringIO(text),delimiter="\t" if "\t" in text.split("\n",1)[0] else ",")
         aliases={"ref":["位号"],"side":["层","层别","面别"],"angle":["角度","旋转"],"x":["中心X","中心 X"],"y":["中心Y","中心 Y"],
                  "mpn":["Manufacturer Part","制造商料号","制造商编号"],"lcsc":["Supplier Part","供应商料号","供应商编号"],"dnp":["不装配"]}
-        rename={alias:cols[key] for key,names in aliases.items() for alias in names}
+        rename={alias:cols[key] for key,names in aliases.items() for alias in names if cols[key] not in rows.fieldnames}
         rows.fieldnames=[rename.get(k.strip(),k.strip()) for k in (rows.fieldnames or [])]
         required=["ref"]+(["side","angle","x","y"] if kind=="cpl" else [])
         if any(cols[k] not in (rows.fieldnames or []) for k in required):
@@ -1154,7 +1183,16 @@ def netlist(a):
         waived_diffs = parse_net_pairs(getattr(a, "allow_reference_diff", None), "invalid reference diff pair")
         ref_grouped = passive_pair_counts(ref_parts, ref_owners)
         cur_grouped = passive_pair_counts(parts, owners)
-        common_nets = set(ref_nets) & set(nets)
+        mapping = read_json(a.reference_net_map) if getattr(a,"reference_net_map",None) else {}
+        require(isinstance(mapping,dict) and all(k in ref_nets and v in nets for k,v in mapping.items()),"invalid reference net map")
+        names = {k:mapping.get(k,k) for k in ref_nets}
+        require(len(set(names.values()))==len(names),"ambiguous reference net map")
+        ref_grouped = {frozenset(names[k] for k in pair):counts for pair,counts in ref_grouped.items()}
+        common_nets = set(names.values()) & set(nets)
+        unmatched = sorted(sorted(pair) for pair in ref_grouped if not pair <= common_nets)
+        for pair in unmatched:
+            if frozenset(pair) not in waived_diffs:
+                issues.append(["unmatched_reference_pair",pair])
         fmt = lambda cnt: [f"{k}:{v}x{n}" for (k, v), n in sorted(cnt.items())]
         for pair in sorted(set(ref_grouped) | set(cur_grouped), key=lambda s: sorted(s)):
             if not (pair <= common_nets) or pair in waived_diffs:
@@ -1163,7 +1201,7 @@ def netlist(a):
             cur_cnt = cur_grouped.get(pair, Counter())
             if ref_cnt != cur_cnt:
                 issues.append(["reference_passive_mismatch", sorted(pair), fmt(ref_cnt), fmt(cur_cnt)])
-    return {"ok": not issues, "issues": issues, "bridged_domains": groups}
+    return {"ok": not issues, "issues": issues, "bridged_domains": groups, "unmatched_reference_pairs":unmatched if getattr(a,"reference_netlist",None) else []}
 
 
 def components(board):
@@ -1199,48 +1237,114 @@ def angles(path):
     return sorted(ranking,key=lambda r:(r["crossings"],r["manhattan_mm"],r["angle"]))
 
 
-def pad_overlap(pad,x_mm,y_mm,radius):
-    dx = x_mm-finite(pad["x_mm"])
-    dy = y_mm-finite(pad["y_mm"])
+def pad_geometry(pad):
+    """Return a world-space polygon, segment or point plus its rounding radius (mm)."""
+    cx,cy = xy([pad["x_mm"],pad["y_mm"]])
     shape = pad.get("shape","rect").lower()
-    if shape in ("circle","round"):
+    if shape in ("circle","round","ngon"):
         diameter = finite(pad.get("diameter_mm",pad.get("width_mm")))
-        require(diameter>0,"invalid circular pad")
-        return math.hypot(dx,dy)<=diameter/2+radius
+        require(diameter>0,"invalid pad diameter")
+        if shape!="ngon":
+            return [(cx,cy)],diameter/2
+        n = pad["sides"]
+        require(type(n) is int and 3<=n<=4096,"invalid pad sides")
+        local = [(diameter/2*math.cos(math.tau*i/n),diameter/2*math.sin(math.tau*i/n)) for i in range(n)]
+        radius = 0
+    elif shape=="polygon":
+        points = [xy(p) for p in pad["points_mm"]]
+        require(len(set(points))>=3,"invalid polygon pad")
+        return points,0
     else:
-        require(shape in ("rect","rectangle"), "unsupported pad shape")
-        # PCB and schematic are y-UP, positive rotation CCW. Invert the pad
-        # transform to measure distance in its local rectangle.
-        theta = math.radians(finite(pad.get("rotation",0)))
-        u,v = dx*math.cos(theta)+dy*math.sin(theta),dy*math.cos(theta)-dx*math.sin(theta)
-        w,h = finite(pad["width_mm"]),finite(pad["height_mm"])
-        require(w>0 and h>0,"invalid pad size")
-        return math.hypot(max(abs(u)-w/2,0),max(abs(v)-h/2,0))<=radius
+        w,h = finite(pad["width_mm"])/2,finite(pad["height_mm"])/2
+        require(min(w,h)>0,"invalid pad size")
+        if shape=="ellipse":
+            # Circumscribed polygon bounds the curved copper between samples.
+            n = 64
+            scale = 1/math.cos(math.pi/n)
+            local = [(scale*w*math.cos(math.tau*i/n),scale*h*math.sin(math.tau*i/n)) for i in range(n)]
+            radius = 0
+        else:
+            require(shape in ("oval","rect","rectangle"),"unsupported pad shape")
+            radius = min(w,h) if shape=="oval" else finite(pad.get("round_mm",0))
+            require(0<=radius<=min(w,h),"invalid pad rounding")
+            u,v = w-radius,h-radius
+            local = list(dict.fromkeys([(-u,-v),(u,-v),(u,v),(-u,v)]))
+    theta = math.radians(finite(pad.get("rotation",0)))
+    c,s = math.cos(theta),math.sin(theta)
+    return [(cx+x*c-y*s,cy+x*s+y*c) for x,y in local],radius
 
 
-def pad_touches_outline(pad, outline_mm, tol_mm=0.5*0.0254):
-    cx, cy = finite(pad["x_mm"]), finite(pad["y_mm"])
-    pad_overlap(pad, cx, cy, 0)
-    if interior((cx, cy), [outline_mm]) or any(pad_overlap(pad, vx, vy, tol_mm) for vx, vy in outline_mm):
+def shapes_touch(left,right,radius=0):
+    if any(max(p[i] for p in left)+radius < min(q[i] for q in right) or
+           max(q[i] for q in right)+radius < min(p[i] for p in left) for i in (0,1)):
+        return False
+    if interior(left[0],[right]) or interior(right[0],[left]):
         return True
-    shape = pad.get("shape", "rect").lower()
-    if shape in ("circle", "round"):
-        r = finite(pad.get("diameter_mm", pad.get("width_mm"))) / 2
-        return any(not clear_of_circle(a, b, (cx, cy), r + tol_mm) for a, b in edges(outline_mm) if a != b)
-    w, h = finite(pad["width_mm"]) / 2, finite(pad["height_mm"]) / 2
-    theta = math.radians(finite(pad.get("rotation", 0)))
-    cos_t, sin_t = math.cos(theta), math.sin(theta)
-    corners = [(cx + u*cos_t - v*sin_t, cy + u*sin_t + v*cos_t) for u, v in ((-w,-h),(w,-h),(w,h),(-w,h))]
-    if any(interior(pt, [outline_mm]) for pt in corners):
-        return True
-    return any(
-        intersects(p1, p2, a, b)
-        or not clear_of_circle(a, b, p1, tol_mm)
-        or not clear_of_circle(p1, p2, a, tol_mm)
-        for p1, p2 in edges(corners)
-        for a, b in edges(outline_mm)
-        if a != b and p1 != p2
-    )
+    for a,b in edges(left):
+        for c,d in edges(right):
+            if intersects(a,b,c,d):
+                return True
+            if a!=b and any(not clear_of_circle(a,b,p,radius) for p in (c,d)):
+                return True
+            if c!=d and any(not clear_of_circle(c,d,p,radius) for p in (a,b)):
+                return True
+            if dist(a,c)<=radius:
+                return True
+    return False
+
+
+def pad_overlap(pad,x_mm,y_mm,radius):
+    core,r = pad_geometry(pad)
+    return shapes_touch(core,[(x_mm,y_mm)],r+radius)
+
+
+def board_geometry_issues(board,pads):
+    def contour(points,scale):
+        loop = [(x*scale,y*scale) for x,y in map(xy,points)]
+        require(len(set(loop))>=3,"invalid board contour")
+        return loop
+    outline = contour(board["outline"],.0254) if "outline" in board else []
+    holes = [contour(loop,scale) for key,scale in (("cutouts_mil" if "cutouts_mil" in board else "cutouts",.0254),("cutouts_mm",1))
+             for loop in board.get(key,[])]
+    issues = []
+    geometries = []
+    for pad in pads:
+        core,r = pad_geometry(pad)
+        label = [pad.get("ref"),pad.get("number")]
+        if outline and not shapes_touch(core,outline,r+.0127):
+            issues.append(["pad_outside_outline",*label])
+        if any(shapes_touch(core,hole,r) for hole in holes):
+            issues.append(["pad_in_cutout",*label])
+        xs,ys = zip(*core)
+        geometries.append((min(xs)-r,max(xs)+r,min(ys)-r,max(ys)+r,pad,core,r))
+    active = []
+    for item in sorted(geometries,key=lambda geom:geom[0]):
+        xmin,_,ymin,ymax,pad,core,r = item
+        active = [prev for prev in active if prev[1]>=xmin]
+        for _,_,lo,hi,other,points,rad in active:
+            if hi<ymin or lo>ymax:
+                continue
+            layers = (pad.get("layer"),other.get("layer"))
+            if layers[0]!=layers[1] and 12 not in layers and None not in layers:
+                continue
+            if pad.get("ref")==other.get("ref") and same_pcb_net(pad.get("net"),other.get("net")):
+                continue
+            if shapes_touch(core,points,r+rad):
+                issues.append(["pad_overlap",pad.get("ref"),pad.get("number"),other.get("ref"),other.get("number")])
+        active.append(item)
+    if outline:
+        def escapes(points,radius):
+            return not interior(points[0],[outline]) or any(
+                shapes_touch(points,[a,b],radius) for a,b in edges(outline) if a!=b)
+        for i,via in enumerate(board.get("vias",[])):
+            pos = tuple(v*.0254 for v in via_position(via))
+            if escapes([pos],finite(via["diameter_mm"])/2):
+                issues.append(["via_outside_outline",i])
+        for i,line in enumerate(board.get("lines",[])):
+            pts = [tuple(v*.0254 for v in xy(line[k])) for k in ("start","end")]
+            if escapes(pts,finite(line["width_mil"])*.0127):
+                issues.append(["line_outside_outline",i])
+    return issues
 
 
 def valid_fill_geometry(fill):
@@ -1326,7 +1430,7 @@ def placement(a):
             issues.append(["component_pose_locked_violation",ref])
     pads = list(board.get("pads",[]))
     for ref,part in parts.items():
-        pads.extend(part.get("pads",[]))
+        pads.extend(dict({"ref":ref},**p) for p in part.get("pads",[]))
         if "three_point_check" in part:
             check = part["three_point_check"]
             pts = check["points"]
@@ -1336,15 +1440,7 @@ def placement(a):
             require(expected in (-1,1), "invalid expected_sign")
             if area*expected<=1e-9:
                 issues.append(["three_point_orientation",ref])
-    if board.get("outline") is not None:
-        outline_pts = [tuple(xy(p)) for p in board["outline"]]
-        if len(outline_pts)>=2 and outline_pts[0]==outline_pts[-1]:
-            outline_pts.pop()
-        require(len(set(outline_pts))>=3, "invalid outline")
-        outline_mm = [(x*0.0254, y*0.0254) for x, y in outline_pts]
-        for pad in pads:
-            if not pad_touches_outline(pad, outline_mm):
-                issues.append(["pad_outside_outline", pad.get("ref"), pad.get("number")])
+    issues.extend(board_geometry_issues(board,pads))
     require(isinstance(board["vias"],list),"vias must be a list")
     require(not board["vias"] or pads, "missing_pads_for_via_check")
     for via in board["vias"]:
@@ -1384,7 +1480,7 @@ def copper(a):
     for key in ("min_width_mil","min_via_diameter_mm","min_via_hole_mm"):
         if key in constraints:
             require(finite(constraints[key])>0,"invalid "+key)
-    require(pre_autoroute or requests or constraints or pours or board.get("check_angles") or board.get("cutouts_mm") or board.get("cutouts_mil"),
+    require(pre_autoroute or requests or constraints or pours or board.get("check_angles") or board.get("outline") or board.get("cutouts") or board.get("cutouts_mm") or board.get("cutouts_mil"),
             "no copper paths specified")
     if pre_autoroute:
         seen_pours = set()
@@ -1422,7 +1518,7 @@ def copper(a):
     clearance = finite(board.get("clearance_mm",0)) / 0.0254
     require(clearance >= 0, "negative clearance")
     loops = [[tuple(finite(v)*scale for v in xy(p)) for p in loop] for key,scale in
-             (("cutouts_mil",1),("cutouts_mm",1/0.0254)) for loop in board.get(key,[])]
+             (("cutouts_mil" if "cutouts_mil" in board else "cutouts",1),("cutouts_mm",1/0.0254)) for loop in board.get(key,[])]
     def collides(a,b,r):
         for loop in loops:
             require(len(set(loop))>=3,"invalid cutout")
@@ -1438,8 +1534,9 @@ def copper(a):
         return False
     pads = list(board.get("pads",[]))
     parts = board.get("components",[])
-    for part in parts.values() if isinstance(parts,dict) else parts:
-        pads.extend(part.get("pads",[]))
+    for ref,part in parts.items() if isinstance(parts,dict) else ((p.get("ref"),p) for p in parts):
+        pads.extend(dict({"ref":ref},**p) for p in part.get("pads",[]))
+    constraint_issues.extend(board_geometry_issues(board,pads))
     canon_nets = {}
     for item in (*pads, *vias, *board["lines"]):
         raw_net = item.get("net")
@@ -1544,10 +1641,7 @@ def fab(a):
     columns = spec.get("columns",{})
     if a.out_clean_cpl:
         target = safe_output(a.out_clean_cpl,".csv")
-        ref = columns.get("ref","Designator")
-        if "位号" in cpl.splitlines()[0]:
-            ref = "位号"
-        cpl = placement_export(cpl,{r for r,p in parts.items() if p.get("bom_exclude")},{"ref":ref})
+        cpl = placement_export(cpl,{r for r,p in parts.items() if p.get("bom_exclude")},columns)
     result = verify(parts,bom,cpl,columns)
     issues.extend(result["issues"])
     if not issues and a.out_clean_cpl:
@@ -1566,9 +1660,9 @@ def main():
     parser = JsonParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, handler, required, optional in (
-        ("check-approval",approval,"project stage input-file","input-tag repair-quote enet-file approvals routing-plan placement-baseline delegation-file"),
+        ("check-approval",approval,"project stage input-file","input-tag repair-quote enet-file approvals routing-plan placement-baseline delegation-file historical-delegation-file"),
         ("slice-pdf",slice_pdf,"pdf out-dir vendor mpn package","pages"),
-        ("check-netlist",netlist,"netlist","allow-single-pin-prefix allow-bridged-pair reference-netlist allow-reference-diff"),
+        ("check-netlist",netlist,"netlist","allow-single-pin-prefix allow-bridged-pair reference-netlist reference-net-map allow-reference-diff"),
         ("check-placement",placement,"current","locked-baseline ratsnest-eval"),
         ("check-copper",copper,"board",""),
         ("check-fab",fab,"gerber bom cpl spec","out-clean-cpl empty-reason out-report"),

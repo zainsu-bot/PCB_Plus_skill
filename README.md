@@ -6,28 +6,12 @@
 | --- | --- |
 | [SKILL.md](SKILL.md) | 主流程、阶段门禁与批准条件 |
 | [reuse/](reuse/module-reuse.md) | 现有模块复用流程 |
-| `official/` | 按版本锁在本机拉取的 10 个 EasyEDA 官方仓库（已由 `.gitignore` 忽略，不随本仓上传） |
+| `../.pcb-plus-official/` | 按版本锁在本机拉取的 10 个 EasyEDA 官方仓库 |
 | [ours/](ours/) | 工艺规范、版本锁、取证脚本、离线核验器和测试 |
 
-## `official/` 官方依赖获取说明
+## 官方依赖
 
-`official/` 目录已在 [`.gitignore`](.gitignore) 中排除，不会上传到 GitHub。克隆本仓库后可通过以下任一方式获取全部 10 个官方仓库并检出到 [ours/official.lock](ours/official.lock) 锁定的精确版本：
-
-- **方式一（推荐 · 一键脚本拉取）**：在仓库根目录执行 `python ours/scripts/sync_official.py`（离线复查执行 `python ours/scripts/sync_official.py --check`）。
-- **方式二（手动逐仓获取）**：全部上游仓库均位于 GitHub `easyeda` 官方组织下，源地址与锁定 Commit 如下：
-
-| 本地目录 | 官方获取地址 | 锁定 Commit SHA |
-| --- | --- | --- |
-| `official/easyeda-api-skill` | <https://github.com/easyeda/easyeda-api-skill> | `0394d633a54f62979544dc0006df5d26efc424d5` |
-| `official/easyeda-cli-skill` | <https://github.com/easyeda/easyeda-cli-skill> | `d7470ddacb0a1f06bf4108756b375a30343f3208` |
-| `official/easyeda-client-cli` | <https://github.com/easyeda/easyeda-client-cli> | `5452c638fca802ea29e27277479a56d869feb10a` |
-| `official/easyeda-eprj3-skill` | <https://github.com/easyeda/easyeda-eprj3-skill> | `acb1ed3a8c25cd4365cff95198885e46902b054d` |
-| `official/easyeda-enhanced-schematic-skill` | <https://github.com/easyeda/easyeda-enhanced-schematic-skill> | `0c4b9a0ad94d532923dee5c828a6efa7444f4506` |
-| `official/easyeda-format-skill` | <https://github.com/easyeda/easyeda-format-skill> | `4fcab1747d47b2ae01d7f93a485859970c5cf933` |
-| `official/easyeda-schematic-review-skill` | <https://github.com/easyeda/easyeda-schematic-review-skill> | `9158d0ee061f625abb6438081d93ace17ceb7297` |
-| `official/eext-run-api-gateway` | <https://github.com/easyeda/eext-run-api-gateway> | `72f2f17ef594bd4af761aed476699c56e7eb2c17` |
-| `official/extension-dev-skill` | <https://github.com/easyeda/extension-dev-skill> | `d9148cba524149d17afcbfd196fab3226a8df5da` |
-| `official/spice-model-skill` | <https://github.com/easyeda/spice-model-skill> | `44b55c5eb094ad6cacd8db6fe1c40694464fd951` |
+[版本锁](ours/official.lock)记录 10 个仓库名和提交。运行 `python ours/scripts/sync_official.py` 按锁同步，添加 `--check` 可离线复核。默认缓存位于技能源码目录旁的 `.pcb-plus-official`。直接装在宿主技能目录下时使用用户目录的 `.cache/.pcb-plus-official`。需要自定义时设置 `PCB_PLUS_OFFICIAL_DIR`，或向同步器传入 `--official-dir`。缓存须位于技能发现目录之外。
 
 ## Quick Start
 
@@ -64,7 +48,7 @@
 
 ## 离线核验器
 
-v1.2.0 优先通过宿主选择框记录阶段授权。板框阶段确认层叠与工艺，布局收尾确认《布线规划单》。核验器可比对读回的铜层顺序、贴装面、允许走线层、最小线宽及过孔内外径。
+本技能优先通过宿主选择框记录阶段授权。板框阶段确认层叠与工艺，布局收尾确认《布线规划单》。核验器可比对读回的铜层顺序、贴装面、允许走线层、最小线宽及过孔内外径。
 
 批准模板、委托文件与布线规划单绑定见[审批规范](ours/review.md)。
 

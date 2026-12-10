@@ -1,6 +1,6 @@
 # 工具、出处与边界
 
-按[版本锁](official.lock)使用 official/ 副本。查文档优先 api-skill；cli-skill 与 client-cli 只适配同一条写通道，eprj3-skill 用于已批准的本地工程操作；format-skill 仅读格式。extension-dev-skill、spice-model-skill、DeepPCB 须另外点名。
+按[版本锁](official.lock)使用技能目录旁的 `.pcb-plus-official/` 缓存（可通过 `PCB_PLUS_OFFICIAL_DIR` 指定）。查文档优先 api-skill；cli-skill 与 client-cli 只适配同一条写通道，eprj3-skill 用于已批准的本地工程操作；format-skill 仅读格式。extension-dev-skill、spice-model-skill、DeepPCB 须另外点名。
 
 | 步骤 | 原生能力与官方 skill | 编辑器辅助及边界 |
 |---|---|---|

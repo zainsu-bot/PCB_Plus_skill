@@ -11,6 +11,103 @@ return await (async () => {
     if (number(n) <= 0) throw Error("Invalid SDK dimension");
     return n;
   }
+  function sampleArc(start, end, deg, stepDeg = 10) {
+    const [x0, y0] = [number(start[0]), number(start[1])];
+    const [x1, y1] = [number(end[0]), number(end[1])];
+    const sweep = number(deg);
+    if (Math.abs(sweep) <= 1e-6 || Math.abs(sweep) >= 360) throw Error("Invalid SDK arc sweep: " + sweep);
+    const dx = x1 - x0, dy = y1 - y0, chord = Math.hypot(dx, dy);
+    if (chord <= 1e-9) throw Error("Degenerate arc endpoints");
+    const theta = sweep * Math.PI / 180;
+    const mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+    const nx = -dy / chord, ny = dx / chord;
+    const offset = (chord / 2) / Math.tan(theta / 2);
+    const cx = mx + offset * nx, cy = my + offset * ny;
+    const r = Math.hypot(x0 - cx, y0 - cy);
+    const a0 = Math.atan2(y0 - cy, x0 - cx);
+    const maxStep = 4 * Math.asin(Math.sqrt(Math.min(1, 0.01 / (2 * r))));
+    const steps = Math.max(4, Math.ceil(Math.abs(theta) / Math.min(stepDeg * Math.PI / 180, maxStep)));
+    if (steps > 100000) throw Error("Arc exceeds sampling capacity");
+    const pts = [[x0, y0]];
+    for (let i = 1; i < steps; i++) {
+      const a = a0 + theta * (i / steps);
+      pts.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]);
+    }
+    pts.push([x1, y1]);
+    return pts;
+  }
+  function discretizeRect(src) {
+    const x = number(src[1]), y = number(src[2]), w = positive(src[3]), h = positive(src[4]);
+    const rotDeg = src.length > 5 && src[5] != null ? number(Number(src[5])) : 0;
+    let round = 0;
+    if (src.length >= 8 && src[7] != null) round = Number(src[7]) || 0;
+    else if (src.length === 7 && typeof src[6] === "number" && src[6] > 1) round = src[6];
+    if (round < 0) throw Error("Invalid rectangle corner radius");
+    const r = Math.min(round, w / 2, h / 2);
+    let local = [];
+    if (r <= 1e-6) {
+      local = [[0, 0], [w, 0], [w, -h], [0, -h], [0, 0]];
+    } else {
+      const arcCorner = (cx, cy, aStartDeg, aEndDeg) => {
+        const steps = 6, out = [];
+        for (let i = 0; i <= steps; i++) {
+          const a = (aStartDeg + (aEndDeg - aStartDeg) * (i / steps)) * Math.PI / 180;
+          out.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]);
+        }
+        return out;
+      };
+      local.push(...arcCorner(r, -r, 180, 90));
+      local.push(...arcCorner(w - r, -r, 90, 0));
+      local.push(...arcCorner(w - r, -h + r, 0, -90));
+      local.push(...arcCorner(r, -h + r, -90, -180));
+      local.push([local[0][0], local[0][1]]);
+    }
+    if (Math.abs(rotDeg) <= 1e-9) return local.map(([u, v]) => [x + u, y + v]);
+    const cx = w / 2, cy = -h / 2, rad = rotDeg * Math.PI / 180;
+    const cosT = Math.cos(rad), sinT = Math.sin(rad);
+    return local.map(([u, v]) => {
+      const du = u - cx, dv = v - cy;
+      return [x + cx + du * cosT - dv * sinT, y + cy + du * sinT + dv * cosT];
+    });
+  }
+  function discretizePolygonSource(src, stepDeg = 5) {
+    if (!Array.isArray(src) || !src.length) throw Error("Empty polygon source");
+    if (src[0] === "R") return discretizeRect(src);
+    if (src[0] === "CIRCLE") {
+      const cx = number(src[1]), cy = number(src[2]), r = positive(src[3]);
+      const pts = [];
+      for (let i = 0; i < 36; i++) {
+        const a = (2 * Math.PI * i) / 36;
+        pts.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]);
+      }
+      pts.push([pts[0][0], pts[0][1]]);
+      return pts;
+    }
+    if (src.length < 4) throw Error("Unsupported polygon path");
+    const path = [[number(src[0]), number(src[1])]];
+    let i = 2, mode = "L";
+    while (i < src.length) {
+      const tok = src[i];
+      if (typeof tok === "string") {
+        if (!["L", "ARC", "CARC"].includes(tok)) throw Error("Unsupported polygon command: " + tok);
+        mode = tok;
+        i += 1;
+        continue;
+      }
+      if (mode === "L") {
+        if (i + 1 >= src.length) throw Error("Incomplete polygon L segment");
+        path.push([number(src[i]), number(src[i + 1])]);
+        i += 2;
+      } else {
+        if (i + 2 >= src.length) throw Error("Incomplete polygon ARC segment");
+        const deg = number(src[i]), ex = number(src[i + 1]), ey = number(src[i + 2]);
+        const seg = sampleArc(path.at(-1), [ex, ey], deg, stepDeg);
+        path.push(...seg.slice(1));
+        i += 3;
+      }
+    }
+    return path;
+  }
   const evidence = {};
   if (typeof eda.pcb_Layer?.getStackup === "function") {
     const raw = await eda.pcb_Layer.getStackup();
@@ -32,6 +129,7 @@ return await (async () => {
     evidence.stackup = {total_thickness:positive(raw.totalThickness),unit:raw.unit,layers};
     evidence.copper_layers = ids;
   }
+  const isCopperLayer = layer => evidence.copper_layers?.includes(layer) || [1,2].includes(layer) || (layer>=15 && layer<=44);
   const mm = n => number(n) * 0.0254;
   const position = p => ({x_mm:mm(p.getState_X()), y_mm:mm(p.getState_Y())});
   const components = [], pads = [], seenPads = new Set();
@@ -39,14 +137,49 @@ return await (async () => {
     const numberText = p.getState_PadNumber();
     if (!numberText || seenPads.has(p.getState_PrimitiveId())) return;
     seenPads.add(p.getState_PrimitiveId());
-    const [type,w,h] = p.getState_Pad();
-    if (!["ELLIPSE","RECT","RECTANGLE"].includes(type)) throw Error("Unsupported pad geometry: "+type);
-    const circle = type === "ELLIPSE" && w === h;
+    const padSpec = p.getState_Pad();
+    if (!Array.isArray(padSpec) || !padSpec.length) throw Error("Missing pad geometry");
+    const type = padSpec[0];
     const layer = p.getState_Layer();
-    pads.push({...position(p),ref,number:numberText,layer,rotation:number(p.getState_Rotation()),
-      net:p.getState_Net(),smd:[1,2].includes(layer),epad:/^(EP|EPAD|EXPOSED[ _-]?PAD)$/i.test(numberText) && [1,2].includes(layer),
-      shape:circle?"circle":"rect",width_mm:mm(positive(w)),height_mm:mm(positive(h)),
-      ...(circle?{diameter_mm:mm(w)}:{})});
+    const rot = number(p.getState_Rotation());
+    const base = {...position(p), ref, number:numberText, layer, rotation:rot,
+      net:p.getState_Net(), smd:[1,2].includes(layer),
+      epad:/^(EP|EPAD|EXPOSED[ _-]?PAD)$/i.test(numberText) && [1,2].includes(layer)};
+    if (type === "ELLIPSE") {
+      const w = positive(padSpec[1]), h = positive(padSpec[2]);
+      const circle = Math.abs(w - h) <= 1e-6;
+      pads.push({...base, shape: circle ? "circle" : "ellipse", width_mm:mm(w), height_mm:mm(h),
+        ...(circle ? {diameter_mm:mm(w)} : {})});
+    } else if (type === "OVAL" || type === "OBLONG") {
+      const w = positive(padSpec[1]), h = positive(padSpec[2]);
+      const circle = Math.abs(w - h) <= 1e-6;
+      pads.push({...base, shape: circle ? "circle" : "oval", width_mm:mm(w), height_mm:mm(h),
+        ...(circle ? {diameter_mm:mm(w)} : {})});
+    } else if (type === "RECT" || type === "RECTANGLE") {
+      const w = positive(padSpec[1]), h = positive(padSpec[2]);
+      const round = padSpec.length > 3 && Number.isFinite(padSpec[3]) && padSpec[3] > 0 ? mm(padSpec[3]) : undefined;
+      pads.push({...base, shape:"rect", width_mm:mm(w), height_mm:mm(h), ...(round ? {round_mm:round} : {})});
+    } else if (type === "NGON" || type === "REGULAR_POLYGON") {
+      const d = positive(padSpec[1]), sides = Math.round(number(padSpec[2]));
+      if (sides < 3) throw Error("Invalid NGON pad sides: " + sides);
+      pads.push({...base, shape:"ngon", diameter_mm:mm(d), width_mm:mm(d), height_mm:mm(d), sides});
+    } else if (type === "POLYGON" || type === "POLYLINE_COMPLEX_POLYGON") {
+      const rawPoly = typeof padSpec[1]?.getSource === "function" ? padSpec[1].getSource() : padSpec[1];
+      const outer = Array.isArray(rawPoly?.[0]) ? rawPoly[0] : rawPoly;
+      const ptsMil = discretizePolygonSource(outer, 10);
+      if (ptsMil.length > 1 && ptsMil[0][0] === ptsMil.at(-1)[0] && ptsMil[0][1] === ptsMil.at(-1)[1]) ptsMil.pop();
+      if (ptsMil.length < 3) throw Error("Degenerate POLYGON pad");
+      const px = number(p.getState_X()), py = number(p.getState_Y());
+      // SDK custom pad vertices are relative to the pad origin.
+      const rad = rot * Math.PI / 180, cosT = Math.cos(rad), sinT = Math.sin(rad);
+      const worldMil = ptsMil.map(([u, v]) => [px + u * cosT - v * sinT, py + u * sinT + v * cosT]);
+      const xs = worldMil.map(pt => pt[0]), ys = worldMil.map(pt => pt[1]);
+      const w = Math.max(...xs) - Math.min(...xs), h = Math.max(...ys) - Math.min(...ys);
+      pads.push({...base, shape:"polygon", width_mm:mm(positive(w)), height_mm:mm(positive(h)),
+        points_mm: worldMil.map(([qx, qy]) => [mm(qx), mm(qy)])});
+    } else {
+      throw Error("Unsupported pad geometry: " + type);
+    }
   }
   for (const c of await eda.pcb_PrimitiveComponent.getAll()) {
     const ref = c.getState_Designator(), layer = c.getState_Layer();
@@ -71,39 +204,44 @@ return await (async () => {
     const layer = l.getState_Layer(), start=[number(l.getState_StartX()),number(l.getState_StartY())],
       end=[number(l.getState_EndX()),number(l.getState_EndY())];
     if (layer===11) pieces.push([start,end]);
-    else if (evidence.copper_layers?.includes(layer) || [1,2].includes(layer) || (layer>=15 && layer<=44))
+    else if (isCopperLayer(layer))
       lines.push({layer,start,end,net:l.getState_Net(),width_mil:positive(l.getState_LineWidth())});
   }
-  if ((await eda.pcb_PrimitiveArc.getAll()).some(a=>a.getState_Layer()===11 || a.getState_Net()))
-    throw Error("Arc geometry requires independent contour or copper evidence");
+  for (const a of await eda.pcb_PrimitiveArc.getAll()) {
+    const layer = a.getState_Layer();
+    const start = [number(a.getState_StartX()), number(a.getState_StartY())];
+    const end = [number(a.getState_EndX()), number(a.getState_EndY())];
+    const deg = number(a.getState_ArcAngle());
+    if (layer === 11) {
+      pieces.push(sampleArc(start, end, deg, 5));
+    } else if (isCopperLayer(layer)) {
+      const pts = sampleArc(start, end, deg, 10);
+      const width_mil = positive(a.getState_LineWidth()), net = a.getState_Net(), arcId = String(a.getState_PrimitiveId() ?? "");
+      for (let i = 0; i + 1 < pts.length; i++) {
+        lines.push({layer, start:pts[i], end:pts[i+1], net, width_mil, ...(arcId ? {from_arc:arcId} : {})});
+      }
+    }
+  }
   for (const poly of await eda.pcb_PrimitivePolyline.getAll()) {
     if (poly.getState_Layer()!==11) continue;
     const src=poly.getState_Polygon().getSource();
-    const unrotatedRect = src[0]==="R" && src.length>=5 && !src[5]
-      && (src.length<7 || [0,1,false,true,null,undefined].includes(src[6]))
-      && !src.slice(7).some(Boolean);
-    if (unrotatedRect) {
-      const x=number(src[1]), y=number(src[2]), w=positive(src[3]), h=positive(src[4]);
-      pieces.push([[x,y],[x+w,y],[x+w,y-h],[x,y-h],[x,y]]);
-    } else if (src[0]==="R") {
-      throw Error("Rotated or rounded rectangle requires explicit polygon path");
-    } else {
-      const coords=src.filter(v=>v!=="L").map(number), path=[];
-      if (coords.length%2 || coords.length<4) throw Error("Unsupported outline path");
-      for (let i=0;i<coords.length;i+=2) path.push(coords.slice(i,i+2));
-      pieces.push(path);
-    }
+    const path=discretizePolygonSource(src, 5);
+    if (path.length<2) throw Error("Unsupported outline path");
+    pieces.push(path);
   }
-  const rings=[], equal=(a,b)=>a[0]===b[0] && a[1]===b[1];
+  const rings=[], nearPt=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1])<=1e-4;
   while (pieces.length) {
     const path=pieces.pop();
-    while (!equal(path[0],path.at(-1))) {
-      const matches=pieces.filter(p=>equal(p[0],path.at(-1)) || equal(p.at(-1),path.at(-1)));
+    while (!nearPt(path[0],path.at(-1))) {
+      const matches=pieces.filter(p=>nearPt(p[0],path.at(-1)) || nearPt(p.at(-1),path.at(-1)));
       if (matches.length!==1) throw Error("Open or branching outline");
       const next=matches[0];
       pieces.splice(pieces.indexOf(next),1);
-      if (!equal(next[0],path.at(-1))) next.reverse();
+      if (!nearPt(next[0],path.at(-1))) next.reverse();
       path.push(...next.slice(1));
+    }
+    if (path.length>=2 && ! (path[0][0]===path.at(-1)[0] && path[0][1]===path.at(-1)[1])) {
+      path[path.length-1] = [path[0][0], path[0][1]];
     }
     if (path.length<4) throw Error("Degenerate outline");
     rings.push(path);

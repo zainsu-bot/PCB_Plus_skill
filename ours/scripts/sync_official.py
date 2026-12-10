@@ -1,16 +1,39 @@
-"""Populate or verify the official EasyEDA repositories at their locked commits."""
+"""Populate or verify the official EasyEDA repositories at their locked commits outside the skill discovery tree."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
-
 import sys
 
 sys.dont_write_bytecode = True
 from verify_pcb_plus import parse_lock
 
 ROOT = Path(__file__).resolve().parents[2]
+LEXICAL_ROOT = Path(os.path.abspath(__file__)).parents[2]
+
+
+def official_dir(explicit=None, root=ROOT):
+    value = explicit or os.environ.get("PCB_PLUS_OFFICIAL_DIR")
+    if value:
+        return Path(value).expanduser().absolute()
+    parent = root.parent
+    if any(parent.is_relative_to(p) for p in protected_skill_roots()):
+        parent = Path.home() / ".cache"
+    return parent / ".pcb-plus-official"
+
+
+def protected_skill_roots():
+    return [
+        LEXICAL_ROOT,
+        ROOT,
+        *(Path.home() / p for p in (".agents/skills", ".codex/skills", ".gemini/config", ".claude/skills")),
+    ]
+
+
+def paths_overlap(a: Path, b: Path) -> bool:
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
 
 
 def git(repo, *args):
@@ -56,19 +79,26 @@ def checkout(repo, revision, check_only):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="verify locally without fetching")
+    parser.add_argument("--official-dir", help="external vendor cache directory (default: ../.pcb-plus-official)")
     args = parser.parse_args()
     rows = {}
     try:
+        cache = official_dir(args.official_dir).resolve()
+        for guarded in protected_skill_roots():
+            if paths_overlap(cache, guarded.resolve(strict=False)) or paths_overlap(cache, guarded):
+                raise ValueError(f"official cache overlaps skill discovery directory: {guarded}")
+        if not args.check:
+            cache.mkdir(parents=True, exist_ok=True)
         locks = parse_lock((ROOT / "ours/official.lock").read_bytes())
         for name, revision in locks.items():
             try:
                 if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
                     raise ValueError("invalid repository name")
-                head = checkout(ROOT / "official" / name, revision, args.check)
+                head = checkout(cache / name, revision, args.check)
                 rows[name] = {"ok": True, "head": head}
             except (ValueError, OSError) as exc:
                 rows[name] = {"ok": False, "error": str(exc)}
-        report = {"ok": all(r["ok"] for r in rows.values()), "repositories": rows}
+        report = {"ok": all(r["ok"] for r in rows.values()), "official_dir": str(cache), "repositories": rows}
     except (ValueError, OSError) as exc:
         report = {"ok": False, "error": str(exc)}
     print(json.dumps(report))
