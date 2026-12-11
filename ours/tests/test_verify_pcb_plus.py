@@ -795,6 +795,27 @@ class Checks(unittest.TestCase):
         for body in (b"G05", b"G00X1Y1", b"T02\nX1Y1"):
             self.assertEqual(inspect({"board.gko": profile, "board.drl": nc_header + body + b"\nM30"}, **strict), ([invalid[1]], []))
 
+    def test_outline_intersections(self):
+        header = b"%FSLAX45Y45*%%MOMM*%%ADD10C,0.15*%D10*G75*"
+        square = b"G01X0Y0D02*X100Y0D01*X100Y100D01*X0Y100D01*X0Y0D01*"
+        def circle(x, y, radius):
+            return f"X{x+radius}Y{y}D02*G03X{x+radius}Y{y}I{-radius}J0D01*".encode()
+        cases = {
+            "asymmetric bow tie": (False, b"G01X0Y0D02*X80Y90D01*X0Y90D01*X120Y0D01*X0Y0D01*"),
+            "adjacent line reversal": (False, b"G01X0Y0D02*X100Y0D01*X30Y0D01*X100Y90D01*X0Y0D01*"),
+            "corner touches unrelated edge": (False, b"G01X0Y0D02*X100Y0D01*X100Y100D01*X30Y0D01*X0Y100D01*X0Y0D01*"),
+            "arc crosses profile": (False, square + circle(90, 50, 20)),
+            "arc tangent to profile": (False, square + circle(80, 50, 20)),
+            "circle crossings": (False, circle(0, 0, 40) + circle(65, 0, 40)),
+            "overlap on same circle": (False, circle(0, 0, 40) + b"X0Y40D02*G03X0Y-40I0J-40D01*G01X0Y40D01*"),
+            "disjoint nested cutout": (True, square + circle(50, 50, 20)),
+            "opposite semicircles": (True, b"X0Y0D02*G03X100Y0I50J0D01*X0Y0I-50J0D01*"),
+            "straight diameter closes arc": (True, b"X0Y0D02*G03X100Y0I50J0D01*G01X0Y0D01*"),
+        }
+        for label, (expected, draws) in cases.items():
+            with self.subTest(label=label):
+                self.assertEqual(verify.closed_gerber_outline(header + draws + b"M02*"), expected)
+
     def test_external_ledger_inside_project(self):
         project=self.root/"board.eprj3"
         project.mkdir()

@@ -12,6 +12,7 @@ import re
 import sys
 import unicodedata
 from collections import Counter, defaultdict
+from typing import NamedTuple
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from itertools import combinations
@@ -462,6 +463,114 @@ def gerber_graphics(data):
         position=end
     return counts
 
+class ProfileEdge(NamedTuple):
+    start: tuple
+    end: tuple
+    center: complex | None
+    sweep: float
+    area: float
+
+    def on_arc(self, point, tolerance):
+        radial = point - self.center
+        initial = complex(*self.start) - self.center
+        if abs(abs(radial) - abs(initial)) > tolerance:
+            return False
+        if abs(self.sweep) == math.tau:
+            return True
+        if any(abs(point - complex(*p)) <= tolerance for p in (self.start, self.end)):
+            return True
+        turn = radial * initial.conjugate()
+        angle = math.copysign(1, self.sweep) * math.atan2(turn.imag, turn.real)
+        return angle % math.tau <= abs(self.sweep)
+
+
+def profile_edges_conflict(first, second):
+    """Only a point that is an endpoint of both strokes may be shared."""
+    common = set((first.start, first.end)).intersection((second.start, second.end))
+    if first.center is None and second.center is None:
+        if not intersects(first.start, first.end, second.start, second.end):
+            return False
+        if len(common) != 1:
+            return True
+        joint, = common
+        a = first.start if first.end == joint else first.end
+        b = second.start if second.end == joint else second.end
+        ax, ay = a[0] - joint[0], a[1] - joint[1]
+        bx, by = b[0] - joint[0], b[1] - joint[1]
+        return ax * by == ay * bx and ax * bx + ay * by > 0
+
+    if second.center is None:
+        first, second = second, first
+    # Tolerance only absorbs floating-point roundoff, in Gerber integer coordinate units.
+    radius = abs(complex(*second.start) - second.center)
+    size = max(abs(second.center), radius, *(abs(complex(*p)) for p in (first.start, first.end)))
+    tol = max(1e-8, 32 * math.ulp(size))
+    def forbidden(point):
+        return all(abs(point - complex(*p)) > tol for p in common)
+
+    start = complex(*first.start)
+    if first.center is None:
+        delta = complex(*first.end) - start
+        direction = delta / abs(delta)
+        local = (second.center - start) * direction.conjugate()
+        if abs(local.imag) > radius + tol:
+            return False
+        half = math.sqrt(max(0, (radius - abs(local.imag)) * (radius + abs(local.imag))))
+        for t in (local.real - half, local.real + half):
+            point = start + t * direction
+            if -tol <= t <= abs(delta) + tol and second.on_arc(point, tol) and forbidden(point):
+                return True
+        return False
+
+    other_radius = abs(start - first.center)
+    offset = second.center - first.center
+    gap = abs(offset)
+    if gap <= tol:
+        if abs(other_radius - radius) > tol:
+            return False
+        # Coincident supporting circles: an interior endpoint or a shared arc
+        # midpoint distinguishes overlap from two complementary arcs.
+        for arc, other in ((first, second), (second, first)):
+            half = arc.sweep / 2
+            midpoint = arc.center + (complex(*arc.start) - arc.center) * complex(math.cos(half), math.sin(half))
+            if other.on_arc(midpoint, tol):
+                return True
+            if any(forbidden(complex(*p)) and other.on_arc(complex(*p), tol) for p in (arc.start, arc.end)):
+                return True
+        return False
+    if gap > other_radius + radius + tol or gap < abs(other_radius - radius) - tol:
+        return False
+    along = ((other_radius - radius) * (other_radius + radius) + gap**2) / (2 * gap)
+    height = math.sqrt(max(0, (other_radius - along) * (other_radius + along)))
+    direction = offset / gap
+    base = first.center + along * direction
+    for point in (base + 1j * height * direction, base - 1j * height * direction):
+        if forbidden(point) and first.on_arc(point, tol) and second.on_arc(point, tol):
+            return True
+    return False
+
+
+def profile_crosses_itself(segments):
+    boxes = []
+    for edge in segments:
+        if edge.center is None:
+            xs, ys = zip(edge.start, edge.end)
+            box = (min(xs), max(xs), min(ys), max(ys))
+        else:
+            radius = abs(complex(*edge.start) - edge.center)
+            cx, cy = edge.center.real, edge.center.imag
+            box = (cx - radius, cx + radius, cy - radius, cy + radius)
+        boxes.append((box, edge))
+    active = []
+    for box, edge in sorted(boxes, key=lambda item: item[0][0]):
+        active = [(b, e) for b, e in active if b[1] >= box[0]]
+        for prior, other in active:
+            if prior[3] >= box[2] and prior[2] <= box[3] and profile_edges_conflict(edge, other):
+                return True
+        active.append((box, edge))
+    return False
+
+
 def closed_gerber_outline(data):
     """Check absolute EasyEDA Gerber profile strokes, including circular interpolation."""
     adjacency = defaultdict(list)
@@ -519,37 +628,52 @@ def closed_gerber_outline(data):
             if not (coordinate_format and units and selected in apertures):
                 return False
             area = x * end[1] - y * end[0]
+            center, sweep = None, 0.0
             if interpolation in (2, 3):
                 i, j = (int(v[1:]) if v else 0 for v in draw.group(4, 5))
                 ex, ey = end[0] - x - i, end[1] - y - j
                 radius = math.hypot(i, j)
                 if not radius or abs(math.hypot(ex, ey) - radius) > 2:
                     return False
+                center = complex(x + i, y + j)
+                # Integer-grid rounding can leave slightly different start/end radii.
+                # Project to the perpendicular bisector so the arc meets both vertices.
+                chord = complex(end[0] - x, end[1] - y)
+                if chord:
+                    shift = ((ex**2 + ey**2) - (i**2 + j**2)) / (2 * abs(chord))
+                    if abs(shift) > 2:
+                        return False
+                    center += shift * (chord / abs(chord))
+                initial = complex(x, y) - center
+                radius = abs(initial)
+                turn = (complex(*end) - center) * initial.conjugate()
                 direction = 1 if interpolation == 3 else -1
-                angle = math.atan2(j*ex - i*ey, -i*ex - j*ey)
+                angle = math.atan2(turn.imag, turn.real)
                 sweep = direction * ((direction * angle) % math.tau or math.tau)
                 area += radius**2 * (sweep - math.sin(sweep))
             elif end == position:
                 continue
             index = len(segments)
-            segments.append((position, end, area))
+            segments.append(ProfileEdge(position, end, center, sweep, area))
             adjacency[position].append(index)
             adjacency[end].append(index)
         position = end
     if offset != len(data) or not ended or not segments or any(len(indices) != 2 for indices in adjacency.values()):
         return False
+    if profile_crosses_itself(segments):
+        return False
     # Separate draws may arrive in either order or direction. Every loop must enclose area.
     unused = set(range(len(segments)))
     while unused:
         index = next(iter(unused))
-        start = position = segments[index][0]
+        start = position = segments[index].start
         area = 0
         while index in unused:
             unused.remove(index)
-            a, b, contribution = segments[index]
-            forward = position == a
-            area += contribution if forward else -contribution
-            position = b if forward else a
+            edge = segments[index]
+            forward = position == edge.start
+            area += edge.area if forward else -edge.area
+            position = edge.end if forward else edge.start
             left, right = adjacency[position]
             index = right if left == index else left
         if position != start or not area:
