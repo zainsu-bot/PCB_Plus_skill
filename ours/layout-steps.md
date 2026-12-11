@@ -38,6 +38,8 @@
 3. 手布与自动布线。列出先手布并 primitiveLock 的敏感短线、电源主干和 GND 孔，以及 pcb_Document.startAutoRouting 的 RoutingNets 白名单与 ignoreNets。
 4. 基线绑定。记录签核网表、锁定位姿、已确认层叠、线宽与孔径下限。把 expected_stackup、allowed_sides、allowed_copper_layers、min_width_mil、min_via_diameter_mm 和 min_via_hole_mm 写入取证输入 constraints；按路径设置 allowed_layers，完工后运行 check-placement 与 check-copper。
 
+第 7 步与第 8 步都以过孔铜盘外径和 `clearance_mm` 核对槽边净距，接触或进入净距范围时报告过孔索引。
+
 规划单 JSON 字段、三项基线与约束的校验见[审批规范](review.md)。
 
 负责人看过方案后用选择框点选“确认布线规划单，可以开始：布线”。若提前收到“可以开始：布线”，仍须先补交并明确确认规划，之后才可写第一颗孔、第一条线或下发自动布线。
@@ -101,7 +103,7 @@ pcb_PrimitiveLine / pcb_PrimitiveArc 仅用于搬已知坐标的参考铜、1～
 开工句：`可以开始：投板资料`。
 
 1. 保存、真实重载与新鲜读回后，原生导出 gerber.zip、bom.csv、cpl.csv 到工程外交付目录。也可由负责人用 PCB Delivery Export；手焊样机可选 Interactive Html Bom。
-2. 用[只读制造导出脚本](scripts/export_fab_assets.js)读取 Gerber、BOM、CPL 与画布原点。导出格式与单位见[SDK 已知硬坑](sdk-pitfalls.md)。真实投板在 spec 开启 require_outline_and_drill，核 .gko/.gm1 与 .drl；确无钻孔才设 allow_no_drill。
+2. 用[只读制造导出脚本](scripts/export_fab_assets.js)读取 Gerber、BOM、CPL 与画布原点。导出格式与单位见[SDK 已知硬坑](sdk-pitfalls.md)。真实投板在 spec 开启 `require_outline_and_drill`。核验器读取 .gko/.gm1 的绝对坐标线段和圆弧，检查轮廓闭合且有面积，并核对 .drl 中刀具与实际钻孔或铣槽指令。空文件会报错。无孔板可声明 `allow_no_drill`，允许省略钻孔文件或提供完整无加工记录的 NC 程序。
   必跑 check-fab，以同版叠层和焊盘规格核每层实际 D01/D03/G36 图形、各面 GTP/GBP 开口数 ≥ 应贴 SMD 焊盘数、BOM/CPL、DNP/MPN/LCSC、顶底面、中心坐标偏差 ≤0.01 mm（兼容嘉立创内部 0.1 mil = 2.54 µm 量化网格）及极性件 pin1_rotation；spec 坐标原点、单位及底面器件 pin1_rotation 角度约定须与导出的 CPL 表一致。刻意空铜层须传 --allow-empty-copper 层号与 --empty-reason 理由。按需输出 cpl.clean.csv，保留原始表，以 --out-report 显式指定工程外 verification.json。
 3. 负责人运行嘉立创下单检查（18 项制板、7 项 SMT、同网焊盘间距），顶部「设计 → 检查 DFM」推送本机已安装的嘉立创 DFM 客户端，核真实 3D 贴片极性对位图和板厂 CAM。记录版本、未决项与负责人结论。
 

@@ -740,6 +740,25 @@ class Checks(unittest.TestCase):
         pad["rotation"]=90
         self.assertTrue(verify.pad_overlap(pad,1.27,2.2,0))
 
+    def test_via_cutout_clearance_in_placement_and_copper(self):
+        via = dict(x_mm=2.5, y_mm=2.5, diameter_mm=.5, net="GND")
+        board = dict(components={"U1": {}},
+                     pads=[dict(ref="U1", number="1", shape="circle", net="VCC",
+                                x_mm=.5, y_mm=.5, diameter_mm=.2)],
+                     vias=[via], lines=[], outline=[[0, 0], [200, 0], [200, 200], [0, 200]],
+                     cutouts_mm=[[[2, 2], [3, 2], [3, 3], [2, 3]]], clearance_mm=.125)
+        # Inside, overlapping copper, clearance violation, exact contact, then clear.
+        for x_mm, ok in ((2.5, False), (3.125, False), (3.3125, False),
+                         (3.375, False), (3.5, True)):
+            with self.subTest(x_mm=x_mm):
+                via["x_mm"] = x_mm
+                path = self.data("via-slot", board)
+                placed = self.cli("check-placement", ok, current=path)
+                copper = self.cli("check-copper", ok, board=path)
+                self.assertEqual(placed["issues"], [] if ok else [["via_in_cutout", 0]])
+                self.assertEqual(copper["cutout_issues"], [] if ok else [["via", 0]])
+                self.assertEqual(copper["constraint_issues"], [])
+
     def test_reference_rail_mapping(self):
         parts={"C1":{"Value":"1uF"}}
         ref=self.data("ref",dict(parts=parts,nets={"+3V3":["U1.1","C1.1"],"GND":["U1.2","C1.2"]}))
@@ -752,15 +771,29 @@ class Checks(unittest.TestCase):
         self.assertEqual(self.cli("check-netlist",False,**opts)["issues"][0][0],"reference_passive_mismatch")
 
     def test_outline_drill(self):
-        with ZipFile(self.root/"outline.zip","w") as archive:
-            spec=dict(stackup=[],components={})
-            expected=[["missing_outline_layer"],["missing_drill_file"]]
-            self.assertEqual(verify.verify_artwork(archive,spec,[]),([],expected))
-            spec["require_outline_and_drill"]=True
-            self.assertEqual(verify.verify_artwork(archive,spec,[]),(expected,[]))
-            archive.writestr("board.gm1","outline")
-            spec["allow_no_drill"]=True
-            self.assertEqual(verify.verify_artwork(archive,spec,[]),([],[]))
+        profile = b"%FSLAX45Y45*%\n%MOMM*%\n%ADD10C,0.15*%\nD10*X0Y0D02*X100Y0D01*X100Y100D01*X0Y0D01*M02*"
+        nc_header = b"M48\nMETRIC,LZ\nT01C0.30\n%\nG90\nT01\n"
+        def inspect(files, **options):
+            path = self.root / "outline.zip"
+            with ZipFile(path, "w") as archive:
+                for name, data in files.items():
+                    archive.writestr(name, data)
+            with ZipFile(path) as archive:
+                return verify.verify_artwork(archive, dict(stackup=[], components={}, **options), [])
+        expected = [["missing_outline_layer"], ["missing_drill_file"]]
+        strict = {"require_outline_and_drill": True}
+        self.assertEqual(inspect({}), ([], expected))
+        self.assertEqual(inspect({}, **strict), (expected, []))
+        invalid = [["invalid_outline_layer", "board.gko"], ["invalid_drill_file", "board.drl"]]
+        self.assertEqual(inspect({"board.gko": b"", "board.drl": b""}, **strict), (invalid, []))
+        self.assertEqual(inspect({"board.gko": profile}, allow_no_drill=True, **strict), ([], []))
+        self.assertFalse(verify.closed_gerber_outline(profile.replace(b"X0Y0D01*", b"")))
+        self.assertFalse(verify.closed_gerber_outline(profile.replace(b"X100Y100", b"X200Y0")))
+        self.assertTrue(verify.closed_gerber_outline(profile.split(b"X100Y0D01*")[0] + b"G75*G03X0Y0I50J0D01*M02*"))
+        for body in (b"G05\nX1Y1", b"X1Y1G85X3Y1", b"G00X0Y0\nM15\nG01X3Y0\nM16"):
+            self.assertEqual(inspect({"board.gm1": profile, "board.drl": nc_header + body + b"\nM30"}, **strict), ([], []))
+        for body in (b"G05", b"G00X1Y1", b"T02\nX1Y1"):
+            self.assertEqual(inspect({"board.gko": profile, "board.drl": nc_header + body + b"\nM30"}, **strict), ([invalid[1]], []))
 
     def test_external_ledger_inside_project(self):
         project=self.root/"board.eprj3"
@@ -1028,7 +1061,7 @@ class Checks(unittest.TestCase):
         spec={"stackup":[1,2],"components":{"J1":{"bom_exclude":True},
               "U1":dict(x_mm=0,y_mm=0,side="top",asymmetric=True,pin1_rotation=90,
                         smd_pads={"top":1},mpn="ABC",lcsc="C1")}}
-        artwork={".gko":"X1Y1D01*", ".drl":"M30", ".gtl":"X1Y1D03*",".gbl":"X1Y1D03*",".gtp":"X2Y2D03*"}
+        artwork={".gko":"%MOMM*%%ADD10C,0.15*%D10*X0Y0D02*X50Y0D01*X50Y50D01*X0Y0D01*", ".drl":"M48\nMETRIC\nT01C0.3\n%\nT01\nX1Y1\nM30", ".gtl":"X1Y1D03*",".gbl":"X1Y1D03*",".gtp":"X2Y2D03*"}
         bom=self.root/"bom.csv"
         bom.write_text("位号\t制造商料号\t供应商料号\nU1,\tABC\tC1\n",encoding="utf-16-le")
         cpl=self.root/"cpl.csv"
@@ -1038,7 +1071,7 @@ class Checks(unittest.TestCase):
             archive=self.root/"gerber.zip"
             with ZipFile(archive,"w") as z:
                 for ext,graphics in artwork.items():
-                    z.writestr("board"+ext,"%FSLAX25Y25*%\n"+graphics+"\nM02*")
+                    z.writestr("board"+ext,graphics if ext==".drl" else "%FSLAX25Y25*%\n"+graphics+"\nM02*")
             return self.cli("check-fab",ok,gerber=archive,bom=bom,cpl=cpl,spec=self.data("spec",spec),**extra)
         report=self.root/"verification.json"
         check(True,out_report=report)

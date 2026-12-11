@@ -462,6 +462,176 @@ def gerber_graphics(data):
         position=end
     return counts
 
+def closed_gerber_outline(data):
+    """Check absolute EasyEDA Gerber profile strokes, including circular interpolation."""
+    adjacency = defaultdict(list)
+    segments = []
+    position = (0, 0)
+    mode, interpolation = 2, 1
+    apertures = set()
+    selected = None
+    coordinate_format = units = ended = False
+    data = data.upper().strip()
+    offset = 0
+    for match in re.finditer(rb"\s*(?:G0?4[^*]*\*|%[^%]*%|[^%*]+\*)", data):
+        if match.start() != offset:
+            return False
+        offset = match.end()
+        cmd = match.group().strip()
+        if re.match(rb"G0?4(?=\D)", cmd):
+            continue
+        if ended:
+            return False
+        if cmd.startswith(b"%"):
+            fmt = re.fullmatch(rb"%FSLAX(\d\d)Y(\d\d)\*%", cmd)
+            aperture = re.fullmatch(rb"%ADD(\d+)C,(?:\d+(?:\.\d*)?|\.\d+)\*%", cmd)
+            if fmt:
+                coordinate_format = fmt[1] == fmt[2]
+            elif cmd in (b"%MOMM*%", b"%MOIN*%"):
+                units = True
+            elif aperture:
+                apertures.add(int(aperture[1]))
+            elif not (cmd.startswith((b"%TF.", b"%TA.", b"%TO.", b"%TD")) or cmd == b"%LPD*%"):
+                return False
+            continue
+        cmd = cmd[:-1]
+        if cmd == b"M02":
+            ended = True
+            continue
+        if cmd in (b"G75", b"G90"):
+            continue
+        aperture = re.fullmatch(rb"(?:G54)?D(\d+)", cmd)
+        if aperture and int(aperture[1]) >= 10:
+            selected = int(aperture[1])
+            continue
+        draw = re.fullmatch(rb"(?:G0?([123]))?(X[+-]?\d+)?(Y[+-]?\d+)?(I[+-]?\d+)?(J[+-]?\d+)?(?:D0?([12]))?", cmd)
+        if not draw or not cmd:
+            return False
+        if draw[1]:
+            interpolation = int(draw[1])
+        if draw[6]:
+            mode = int(draw[6])
+        if not any(draw.group(2, 3, 4, 5)):
+            continue
+        x, y = position
+        end = (int(draw[2][1:]) if draw[2] else x, int(draw[3][1:]) if draw[3] else y)
+        if mode == 1:
+            if not (coordinate_format and units and selected in apertures):
+                return False
+            area = x * end[1] - y * end[0]
+            if interpolation in (2, 3):
+                i, j = (int(v[1:]) if v else 0 for v in draw.group(4, 5))
+                ex, ey = end[0] - x - i, end[1] - y - j
+                radius = math.hypot(i, j)
+                if not radius or abs(math.hypot(ex, ey) - radius) > 2:
+                    return False
+                direction = 1 if interpolation == 3 else -1
+                angle = math.atan2(j*ex - i*ey, -i*ex - j*ey)
+                sweep = direction * ((direction * angle) % math.tau or math.tau)
+                area += radius**2 * (sweep - math.sin(sweep))
+            elif end == position:
+                continue
+            index = len(segments)
+            segments.append((position, end, area))
+            adjacency[position].append(index)
+            adjacency[end].append(index)
+        position = end
+    if offset != len(data) or not ended or not segments or any(len(indices) != 2 for indices in adjacency.values()):
+        return False
+    # Separate draws may arrive in either order or direction. Every loop must enclose area.
+    unused = set(range(len(segments)))
+    while unused:
+        index = next(iter(unused))
+        start = position = segments[index][0]
+        area = 0
+        while index in unused:
+            unused.remove(index)
+            a, b, contribution = segments[index]
+            forward = position == a
+            area += contribution if forward else -contribution
+            position = b if forward else a
+            left, right = adjacency[position]
+            index = right if left == index else left
+        if position != start or not area:
+            return False
+    return True
+
+
+def drill_program_status(data):
+    """Return 'cut', 'empty' or 'invalid' for an absolute EasyEDA NC drill/rout program."""
+    records = [line.partition(b";")[0].strip().upper() for line in data.splitlines()]
+    records = [line for line in records if line]
+    if not records or records[0] != b"M48" or records[-1] != b"M30":
+        return "invalid"
+    number = rb"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
+    coordinates = rb"(?:X(" + number + rb"))?(?:Y(" + number + rb"))?"
+    tools = set()
+    header = True
+    units = cut = down = False
+    tool = None
+    motion = 5
+    position = (0., 0.)
+    for cmd in records[1:-1]:
+        if header:
+            declaration = re.fullmatch(rb"T(\d+)C(" + number + rb")", cmd)
+            if declaration and int(declaration[1]) > 0 and 0 < float(declaration[2]) < math.inf:
+                tools.add(int(declaration[1]))
+            elif re.fullmatch(rb"(?:METRIC|INCH)(?:,[\w.]+)*", cmd):
+                units = True
+            elif cmd in (b"%", b"M95"):
+                header = False
+            else:
+                return "invalid"
+            continue
+        if cmd == b"G90":
+            continue
+        selection = re.fullmatch(rb"T(\d+)", cmd)
+        if selection:
+            tool = int(selection[1])
+            if down or (tool and tool not in tools):
+                return "invalid"
+            continue
+        if cmd in (b"M15", b"M16"):
+            if motion == 5 or (cmd == b"M15") == down or tool not in tools:
+                return "invalid"
+            down = cmd == b"M15"
+            continue
+        slot = re.fullmatch(coordinates + rb"G85" + coordinates, cmd)
+        if slot:
+            if tool not in tools or down or not (slot[3] or slot[4]):
+                return "invalid"
+            start = tuple(float(v) if v else old for v, old in zip(slot.group(1, 2), position))
+            position = tuple(float(v) if v else old for v, old in zip(slot.group(3, 4), start))
+            if position == start:
+                return "invalid"
+            cut = True
+            continue
+        move = re.fullmatch(rb"(?:G0?([01235]))?" + coordinates + rb"(?:A(" + number + rb"))?", cmd)
+        if not move:
+            return "invalid"
+        if move[1]:
+            motion = int(move[1])
+        if motion in (0, 5) and down:
+            return "invalid"
+        if not (move[2] or move[3]):
+            if move[4] or not move[1]:
+                return "invalid"
+            continue
+        if tool not in tools:
+            return "invalid"
+        end = tuple(float(v) if v else old for v, old in zip(move.group(2, 3), position))
+        if motion in (2, 3):
+            if not move[4] or float(move[4]) <= 0 or dist(position, end) > 2 * float(move[4]) + 1e-9:
+                return "invalid"
+        elif move[4]:
+            return "invalid"
+        cut |= motion == 5 or (down and end != position)
+        position = end
+    if header or not units or down:
+        return "invalid"
+    return "cut" if cut else "empty"
+
+
 def verify_artwork(archive,spec,parts):
     from pathlib import Path
     files={}
@@ -494,10 +664,20 @@ def verify_artwork(archive,spec,parts):
         expected.subtract(exemptions)
     issues, warnings = [], []
     diagnostics = issues if spec.get("require_outline_and_drill") is True else warnings
-    if not (files.get(".gko") or files.get(".gm1")):
+    outlines = files.get(".gko", []) + files.get(".gm1", [])
+    if not outlines:
         diagnostics.append(["missing_outline_layer"])
-    if not files.get(".drl") and spec.get("allow_no_drill") is not True:
+    for entry in outlines:
+        if not closed_gerber_outline(archive.read(entry)):
+            diagnostics.append(["invalid_outline_layer", entry.filename])
+    drills = files.get(".drl", [])
+    no_drill = spec.get("allow_no_drill") is True
+    if not drills and not no_drill:
         diagnostics.append(["missing_drill_file"])
+    for entry in drills:
+        status = drill_program_status(archive.read(entry))
+        if status == "invalid" or (status == "empty" and not no_drill):
+            diagnostics.append(["invalid_drill_file", entry.filename])
     for side,ext in [("top",".gtp"),("bottom",".gbp")]:
         openings=sum(g["flash"]+g["region"] for f in files.get(ext,[])
                      for g in [gerber_graphics(archive.read(f))])
@@ -1298,14 +1478,37 @@ def pad_overlap(pad,x_mm,y_mm,radius):
     return shapes_touch(core,[(x_mm,y_mm)],r+radius)
 
 
-def board_geometry_issues(board,pads):
-    def contour(points,scale):
-        loop = [(x*scale,y*scale) for x,y in map(xy,points)]
-        require(len(set(loop))>=3,"invalid board contour")
-        return loop
-    outline = contour(board["outline"],.0254) if "outline" in board else []
-    holes = [contour(loop,scale) for key,scale in (("cutouts_mil" if "cutouts_mil" in board else "cutouts",.0254),("cutouts_mm",1))
-             for loop in board.get(key,[])]
+def contour_mm(points, scale):
+    loop = [(x * scale, y * scale) for x, y in map(xy, points)]
+    require(len(set(loop)) >= 3, "invalid board contour")
+    return loop
+
+
+def cutout_geometry(board):
+    mil_key = "cutouts_mil" if "cutouts_mil" in board else "cutouts"
+    holes = [contour_mm(loop, scale) for key, scale in ((mil_key, .0254), ("cutouts_mm", 1))
+             for loop in board.get(key, [])]
+    clearance = finite(board.get("clearance_mm", 0))
+    require(clearance >= 0, "negative clearance")
+    return holes, clearance
+
+
+def vias_in_cutouts(vias, holes, clearance):
+    if not holes:
+        return
+    for index, via in enumerate(vias):
+        diameter = finite(via["diameter_mm"])
+        require(diameter > 0, "invalid via diameter")
+        if "x_mm" in via:
+            center = xy((via["x_mm"], via["y_mm"]))
+        else:
+            center = tuple(v * .0254 for v in via_position(via))
+        if any(shapes_touch([center], hole, diameter / 2 + clearance) for hole in holes):
+            yield index
+
+
+def board_geometry_issues(board,pads,holes):
+    outline = contour_mm(board["outline"],.0254) if "outline" in board else []
     issues = []
     geometries = []
     for pad in pads:
@@ -1440,8 +1643,10 @@ def placement(a):
             require(expected in (-1,1), "invalid expected_sign")
             if area*expected<=1e-9:
                 issues.append(["three_point_orientation",ref])
-    issues.extend(board_geometry_issues(board,pads))
     require(isinstance(board["vias"],list),"vias must be a list")
+    holes, clearance = cutout_geometry(board)
+    issues.extend(board_geometry_issues(board,pads,holes))
+    issues.extend(["via_in_cutout", i] for i in vias_in_cutouts(board["vias"], holes, clearance))
     require(not board["vias"] or pads, "missing_pads_for_via_check")
     for via in board["vias"]:
         radius = finite(via["diameter_mm"])/2
@@ -1515,28 +1720,12 @@ def copper(a):
         paths = inspect(requests, board["lines"], fills, vias)
     angles_found, cutout_issues = [], []
     joints = defaultdict(list)
-    clearance = finite(board.get("clearance_mm",0)) / 0.0254
-    require(clearance >= 0, "negative clearance")
-    loops = [[tuple(finite(v)*scale for v in xy(p)) for p in loop] for key,scale in
-             (("cutouts_mil" if "cutouts_mil" in board else "cutouts",1),("cutouts_mm",1/0.0254)) for loop in board.get(key,[])]
-    def collides(a,b,r):
-        for loop in loops:
-            require(len(set(loop))>=3,"invalid cutout")
-            if interior(a,[loop]) or interior(b,[loop]):
-                return True
-            for c,d in edges(loop):
-                if c==d:
-                    continue
-                if intersects(a,b,c,d) or any(not clear_of_circle(c,d,p,r) for p in (a,b)):
-                    return True
-                if a!=b and any(not clear_of_circle(a,b,p,r) for p in (c,d)):
-                    return True
-        return False
+    holes, clearance = cutout_geometry(board)
     pads = list(board.get("pads",[]))
     parts = board.get("components",[])
     for ref,part in parts.items() if isinstance(parts,dict) else ((p.get("ref"),p) for p in parts):
         pads.extend(dict({"ref":ref},**p) for p in part.get("pads",[]))
-    constraint_issues.extend(board_geometry_issues(board,pads))
+    constraint_issues.extend(board_geometry_issues(board,pads,holes))
     canon_nets = {}
     for item in (*pads, *vias, *board["lines"]):
         raw_net = item.get("net")
@@ -1551,10 +1740,11 @@ def copper(a):
         if "min_width_mil" in constraints and finite(line["width_mil"])+WIDTH_QUANT_TOL_MIL<constraints["min_width_mil"]:
             constraint_issues.append(["trace_width_below_min",i,line["width_mil"]])
         a,b = xy(line["start"]),xy(line["end"])
-        if loops:
+        if holes:
             width = finite(line["width_mil"])
             require(width>0,"invalid trace width")
-            if collides(a,b,width/2+clearance):
+            segment_mm = [(x * .0254, y * .0254) for x, y in (a, b)]
+            if any(shapes_touch(segment_mm, hole, width * .0127 + clearance) for hole in holes):
                 cutout_issues.append(["line",i])
         if board.get("check_angles") and a!=b and line_nk:
             for center,tip in ((a,b),(b,a)):
@@ -1585,13 +1775,7 @@ def copper(a):
             require(0<hole<finite(via["diameter_mm"]),"invalid via hole diameter")
             if hole+VIA_QUANT_TOL_MM<constraints["min_via_hole_mm"]:
                 constraint_issues.append(["via_hole_below_min",i,hole])
-        if not loops:
-            continue
-        diameter = finite(via["diameter_mm"])
-        require(diameter>0,"invalid via diameter")
-        pos = via_position(via)
-        if collides(pos,pos,diameter/0.0508+clearance):
-            cutout_issues.append(["via",i])
+    cutout_issues.extend(["via", i] for i in vias_in_cutouts(vias, holes, clearance))
     return {"ok": all(r["passed"] for r in paths) and not (angles_found or cutout_issues or constraint_issues),
             "constraint_issues":constraint_issues,
             "paths":paths,"angle_issues":angles_found,"cutout_issues":cutout_issues,
