@@ -9,6 +9,7 @@ import stat
 from math import dist, isfinite, radians, tan
 from heapq import heappop, heappush
 import re
+import subprocess
 import sys
 import unicodedata
 from collections import Counter, defaultdict
@@ -31,8 +32,12 @@ def finite(value):
     return value
 
 
+def decode_json(raw):
+    return json.loads(raw, parse_float=lambda s: finite(float(s)), parse_constant=lambda _: finite(float("nan")))
+
+
 def read_json(path):
-    return json.loads(Path(path).read_bytes(), parse_float=lambda s: finite(float(s)), parse_constant=lambda _: finite(float("nan")))
+    return decode_json(Path(path).read_bytes())
 
 
 def safe_output(path, suffix):
@@ -66,6 +71,136 @@ STEPS = {
 SKILL_ROOT = Path(__file__).resolve().parents[2]
 REPAIR_STAGES = {"3","4","6","7","8"}
 HASH_TAGS = {"sha256","enet-sha256","project-sha256","routing-plan-sha256"}
+OFFICIAL_SUBSKILL_ENTRIES = {
+    "easyeda-api-skill": "SKILL.md",
+    "easyeda-cli-skill": "SKILL.md",
+    "easyeda-client-cli": "cli-for-ai.md",
+    "easyeda-enhanced-schematic-skill": "SKILL.md",
+    "easyeda-eprj3-skill": "SKILL.md",
+    "easyeda-format-skill": "SKILL.md",
+    "easyeda-schematic-review-skill": "SKILL.md",
+    "eext-run-api-gateway": "README.md",
+    "extension-dev-skill": "SKILL.md",
+    "spice-model-skill": "SKILL.md",
+}
+STAGE_REQUIRED_SUBSKILLS = {
+    "4": "easyeda-enhanced-schematic-skill",
+    "5": "easyeda-schematic-review-skill",
+}
+
+
+def resolve_official_cache(explicit=None, root=SKILL_ROOT):
+    value = explicit or os.environ.get("PCB_PLUS_OFFICIAL_DIR")
+    if value:
+        return Path(value).expanduser().resolve()
+    parent = root.parent
+    protected = [
+        root,
+        Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve() / "skills",
+        *((Path.home() / p).resolve(strict=False) for p in (".agents/skills", ".codex/skills", ".gemini/config", ".claude/skills")),
+    ]
+    if any(parent.resolve(strict=False).is_relative_to(p) for p in protected):
+        parent = Path.home() / ".cache"
+    return (parent / ".pcb-plus-official").resolve()
+
+
+def parse_skill_frontmatter(raw):
+    text = raw.decode("utf-8-sig")
+    meta = {}
+    if text.startswith("---"):
+        parts = text.split("\n---", 1)
+        if len(parts) == 2:
+            for line in parts[0].splitlines()[1:]:
+                m = re.match(r"^\s*(name|version)\s*:\s*['\"]?([^'\"#\r\n]+?)['\"]?\s*$", line)
+                if m and m[1] not in meta:
+                    meta[m[1]] = m[2].strip()
+    return meta, text
+
+
+def inspect_locked_subskill(repo_name, locks, official_cache):
+    require(repo_name in locks, f"subskill_not_in_official_lock: {repo_name}")
+    entry_rel = OFFICIAL_SUBSKILL_ENTRIES.get(repo_name, "SKILL.md")
+    repo_dir = (Path(official_cache) / repo_name)
+    require(repo_dir.exists() and not repo_dir.is_symlink() and repo_dir.is_dir(),
+            f"missing_locked_subskill_dir: {repo_dir}")
+    repo_dir = repo_dir.resolve()
+    skill_file = repo_dir / entry_rel
+    require(skill_file.exists() and not skill_file.is_symlink() and skill_file.is_file()
+            and skill_file.resolve() == skill_file,
+            f"missing_locked_subskill: {skill_file}")
+    expected_commit = locks[repo_name]
+    if (repo_dir / ".git").exists():
+        head = subprocess.run(["git", "--no-optional-locks", "-C", str(repo_dir), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, errors="replace")
+        require(head.returncode == 0 and head.stdout.strip() == expected_commit,
+                f"unlocked_subskill_commit: {repo_name} expected {expected_commit}")
+        status = subprocess.run(["git", "--no-optional-locks", "-C", str(repo_dir), "status", "--porcelain", "--", entry_rel],
+                                capture_output=True, text=True, errors="replace")
+        require(status.returncode == 0 and not status.stdout.strip(),
+                f"dirty_locked_subskill: {skill_file}")
+    raw = skill_file.read_bytes()
+    meta, text = parse_skill_frontmatter(raw)
+    if repo_name == "easyeda-enhanced-schematic-skill":
+        require(bool(meta.get("version")), "subskill_missing_version: easyeda-enhanced-schematic-skill")
+        require("Flag placement offset calculation" in text and "pinX+10" in text,
+                "subskill_missing_10_unit_fanout_rule: easyeda-enhanced-schematic-skill")
+    return {
+        "skill": repo_name,
+        "path": str(skill_file),
+        "version": meta.get("version", ""),
+        "name": meta.get("name", repo_name),
+        "sha256": sha256(raw).hexdigest(),
+        "commit": expected_commit,
+    }
+
+
+def unwrap_subskill_record(raw, repo_name="easyeda-enhanced-schematic-skill"):
+    if not isinstance(raw, dict):
+        return None
+    if isinstance(raw.get("subskills"), dict) and repo_name in raw["subskills"]:
+        return raw["subskills"][repo_name]
+    if repo_name in raw and isinstance(raw[repo_name], dict):
+        return raw[repo_name]
+    if any(k in raw for k in ("path", "version", "sha256", "execution")):
+        return raw
+    return None
+
+
+def validate_stage4_subskill_record(raw, spec, *, require_commit=False):
+    record = unwrap_subskill_record(raw, spec["skill"])
+    require(isinstance(record, dict),
+            "stage_4_subskill_evidence_required: load and execute locked easyeda-enhanced-schematic-skill/SKILL.md")
+    rec_path = record.get("path")
+    require(isinstance(rec_path, str) and rec_path.strip(), "stage_4_subskill_path_missing")
+    require(Path(rec_path).expanduser().resolve() == Path(spec["path"]).resolve(),
+            f"stage_4_subskill_path_mismatch: expected {spec['path']}")
+    require(record.get("version") == spec["version"],
+            f"stage_4_subskill_version_mismatch: expected {spec['version']}")
+    require(record.get("sha256") == spec["sha256"], "stage_4_subskill_sha256_mismatch")
+    if require_commit or "commit" in record:
+        require(record.get("commit") == spec["commit"], "stage_4_subskill_commit_mismatch")
+    execution = record.get("execution")
+    require(isinstance(execution, dict) and bool(execution), "stage_4_subskill_execution_missing")
+    require(execution.get("fanout_offset_units") == 10, "stage_4_subskill_offset_must_be_10")
+    require(clean_line(execution.get("channel")), "stage_4_subskill_channel_required")
+    require(execution.get("power_symbol") in ("NetFlag:Power", "netflag:Power", "Power")
+            and execution.get("ground_symbol") in ("NetFlag:Ground", "netflag:Ground", "Ground")
+            and execution.get("signal_symbol") in ("NetPort", "NetPort:BI", "NetPort:IN", "NetPort:OUT", "netport"),
+            "stage_4_subskill_symbol_policy_invalid")
+    if "script_path" in execution and execution["script_path"] is not None:
+        script_path = Path(str(execution["script_path"])).expanduser().resolve(strict=True)
+        require(script_path.is_file(), "stage_4_subskill_script_missing")
+        if "script_sha256" in execution:
+            require(sha256(script_path.read_bytes()).hexdigest() == execution["script_sha256"],
+                    "stage_4_subskill_script_sha256_mismatch")
+    return {
+        "skill": spec["skill"],
+        "path": spec["path"],
+        "version": spec["version"],
+        "sha256": spec["sha256"],
+        "commit": spec["commit"],
+        "execution": execution,
+    }
 
 
 def parse_lock(raw):
@@ -146,6 +281,9 @@ def validate_entry(entry, locks):
     repos = entry["official"]
     require(isinstance(repos, dict) and repos and all(k in locks and locks[k]==v for k,v in repos.items()),
             "invalid official commits")
+    required_subskill = STAGE_REQUIRED_SUBSKILLS.get(stage)
+    if required_subskill:
+        require(required_subskill in repos, f"stage_{stage}_missing_official_subskill: {required_subskill}")
     at = datetime.fromisoformat(entry["at"].replace("Z","+00:00"))
     require(at.utcoffset() is not None, "timestamp needs timezone")
     kind = entry.get("kind","start")
@@ -312,7 +450,22 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
         project = Path(a.project)
         require(project.is_absolute(), "absolute project path required")
         project = project.resolve(strict=True)
+        project_dir = project if project.is_dir() else project.parent
+        official_cache = resolve_official_cache(getattr(a, "official_dir", None))
+        required_subskill = STAGE_REQUIRED_SUBSKILLS.get(a.stage)
+        subskill_spec = (inspect_locked_subskill(required_subskill, locks, official_cache)
+                         if required_subskill else None)
+        ext_subskill_path = None
+        ext_subskill_data = None
+        if getattr(a, "subskill_evidence", None):
+            ext_subskill_path = Path(a.subskill_evidence).resolve(strict=True)
+            require(ext_subskill_path.is_file() and not ext_subskill_path.is_relative_to(project_dir),
+                    "subskill evidence inside project or not a file")
+            ext_subskill_raw = ext_subskill_path.read_bytes()
+            ext_subskill_data = decode_json(ext_subskill_raw)
         evidence = {project:project_hash(project)}
+        if ext_subskill_path is not None:
+            evidence[ext_subskill_path] = sha256(ext_subskill_raw).hexdigest()
         result["project_sha256"] = evidence[project]
         source = Path(a.input_file).resolve(strict=True)
         enet = Path(a.enet_file).resolve(strict=True) if a.enet_file else None
@@ -335,6 +488,7 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
             validate_routing_plan(snapshots[plan],snapshots[placement],evidence[enet],evidence[placement])
         result["computed_input"] = "sha256:"+evidence[source]
         starts, candidates = [], []
+        stage_warnings = []
         entries = json.loads(raw)["entries"]
         require(isinstance(entries,list), "invalid ledger")
         inputs = [approvals_path,*evidence]
@@ -349,7 +503,14 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
                     continue
                 recorded, at, hashes = validate_entry(entry,locks)
             except (KeyError,ValueError,TypeError,AttributeError,OSError,RuntimeError) as exc:
-                result["warnings"].append({"index":i,"reason":str(exc)})
+                reason = str(exc)
+                result["warnings"].append({"index":i,"reason":reason})
+                if isinstance(entry,dict) and entry.get("stage")==a.stage:
+                    try:
+                        if Path(entry.get("project","")).resolve()==project:
+                            stage_warnings.append(reason)
+                    except OSError:
+                        pass
                 continue
             if recorded==project:
                 validated.append((i,entry,at,hashes))
@@ -393,10 +554,29 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
             if a.repair_quote is None or any(
                     start_at < at and same_external_inputs(start_hashes,hashes,checked,project)
                     for start_at,start_hashes in starts):
+                verified_subskills = {}
+                if a.stage == "4":
+                    inline_sub = unwrap_subskill_record(entry.get("subskills") or entry.get("subskill"),
+                                                        "easyeda-enhanced-schematic-skill")
+                    ext_sub = unwrap_subskill_record(ext_subskill_data, "easyeda-enhanced-schematic-skill")
+                    require(inline_sub is not None or ext_sub is not None,
+                            "stage_4_subskill_evidence_required: load and execute locked easyeda-enhanced-schematic-skill/SKILL.md")
+                    verified_inline = validate_stage4_subskill_record(inline_sub, subskill_spec) if inline_sub is not None else None
+                    verified_ext = validate_stage4_subskill_record(ext_sub, subskill_spec) if ext_sub is not None else None
+                    if verified_inline and verified_ext:
+                        require(verified_inline == verified_ext, "stage_4_subskill_evidence_conflict")
+                    verified_subskills["easyeda-enhanced-schematic-skill"] = verified_ext or verified_inline
+                elif a.stage == "5" and subskill_spec is not None:
+                    verified_subskills["easyeda-schematic-review-skill"] = subskill_spec
+                if ext_subskill_path is not None:
+                    checked = dict(checked, **{"subskill-evidence": {"path": str(ext_subskill_path),
+                                                                     "sha256": evidence[ext_subskill_path]}})
                 return dict(result,ok=True,verified_inputs=checked,stage=a.stage,at=entry["at"],kind=entry.get("kind","start"),
                             targets=entry.get("targets",[]),approver=entry["approver"],
+                            **(dict(verified_subskills=verified_subskills) if verified_subskills else {}),
                             **(current[3] if entry["approver"]!="user" else {}))
-        result["error"] = "no_matching_v2_approval"
+        subskill_err = next((w for w in stage_warnings if "missing_official_subskill" in w), None)
+        result["error"] = subskill_err or "no_matching_v2_approval"
     except (KeyError,ValueError,TypeError,OSError) as exc:
         result["error"] = str(exc)
     return result
@@ -756,6 +936,124 @@ def drill_program_status(data):
     return "cut" if cut else "empty"
 
 
+def paste_openings(data):
+    """Replay polarity for independent simple shapes. Ambiguous composites need DFM review."""
+    from decimal import Decimal
+
+    def supported(condition):
+        require(condition, "paste_geometry_indeterminate")
+
+    # Coordinates and aperture sizes use the same file unit. Decimal preserves edge contact.
+    scale = None
+    apertures = {}
+    selected = None
+    position = (0, 0)
+    live = {}
+    region = None
+    mode = 2
+    linear = dark = True
+    fmt = rb"%FSLAX([0-9])([0-9])Y\1\2\*%"
+    size = rb"(\d+(?:\.\d*)?|\.\d+)"
+    tokens = re.compile(rb"\s*(%[^%]*%|[^%*]+\*)")
+    data = data.rstrip()
+    offset = 0
+    unit = None
+    while offset < len(data):
+        token = tokens.match(data, offset)
+        supported(token)
+        offset = token.end()
+        cmd = token[1].strip().upper()
+        if cmd == b"M02*":
+            supported(not data[offset:].strip())
+            break
+        if re.match(rb"G0?4(?=[^0-9]|$)", cmd) or cmd in (b"G75*", b"G74*", b"G90*"):
+            continue
+        if cmd in (b"%MOMM*%", b"%MOIN*%"):
+            supported(unit is None)
+            unit = cmd
+            continue
+        if re.fullmatch(rb"%T[FAO]\.[^*%]+\*%|%TD[^*%]*\*%", cmd) or cmd in (
+                b"%IPPOS*%", b"%SR*%", b"%SRX1Y1*%"):
+            continue
+        match = re.fullmatch(fmt, cmd)
+        if match:
+            supported(scale is None)
+            scale = 10 ** int(match[2])
+            continue
+        match = re.fullmatch(rb"%ADD(\d+)([CRO])," + size + rb"(?:X" + size + rb")?\*%", cmd)
+        if match:
+            kind = match[2]
+            supported((kind == b"C") == (match[4] is None) and match[1] not in apertures)
+            w, h = Decimal(match[3].decode()), Decimal((match[4] or match[3]).decode())
+            supported(min(w,h) > 0)
+            apertures[match[1]] = (kind,w,h)
+            continue
+        if cmd in (b"%LPD*%", b"%LPC*%"):
+            supported(region is None)
+            dark = cmd == b"%LPD*%"
+            continue
+        select = re.fullmatch(rb"(?:G54)?D(\d+)\*", cmd)
+        if select and int(select[1]) >= 10:
+            selected = select[1]
+            continue
+        if cmd == b"G36*":
+            supported(region is None)
+            region = []
+            continue
+        if cmd == b"G37*":
+            supported(region and len(region) >= 3)
+            if region[-1] == region[0]:
+                region.pop()
+            supported(len(set(region)) == len(region) and len(region) >= 3)
+            segments = list(zip(region, region[1:] + region[:1]))
+            supported(any((b[0]-a[0])*(c[1]-a[1]) != (b[1]-a[1])*(c[0]-a[0])
+                          for a,b in segments for c in [region[0]]))
+            for i,(a,b) in enumerate(segments):
+                for j in range(i+2,len(segments)):
+                    if i or j != len(segments)-1:
+                        supported(not intersects(a,b,*segments[j]))
+            # A polygon has no distinguished start vertex or traversal direction.
+            i = region.index(min(region))
+            points = region[i:] + region[:i]
+            key = ("region", min(tuple(points), tuple(points[:1]+points[:0:-1])))
+            xs,ys = zip(*points)
+            box = min(xs),min(ys),max(xs),max(ys)
+            region = None
+        else:
+            draw = re.fullmatch(rb"(?:G0?([123]))?(?:X([+-]?\d+))?(?:Y([+-]?\d+))?(?:D0?([123]))?\*",cmd)
+            supported(draw)
+            if draw[1]:
+                linear = draw[1] == b"1"
+            if not any(draw.group(2,3,4)):
+                continue
+            if draw[4]:
+                mode = int(draw[4])
+            position = tuple(int(v) if v else prev for v,prev in zip(draw.group(2,3),position))
+            if region is not None:
+                supported((mode == 2 and not region) or (mode == 1 and region and linear))
+                region.append(position)
+                continue
+            if mode == 2:
+                continue
+            supported(mode == 3 and scale and selected in apertures)
+            kind,w,h = apertures[selected]
+            x,y = position
+            key = (kind,w,h,x,y)
+            box = (x-w*scale/2,y-h*scale/2,x+w*scale/2,y+h*scale/2)
+        if key in live:
+            if not dark:
+                del live[key]
+            continue
+        for left,bottom,right,top in live.values():
+            supported(box[2]<left or right<box[0] or box[3]<bottom or top<box[1])
+        if dark:
+            live[key] = box
+    else:
+        supported(False)  # Missing end of file command.
+    supported(region is None)
+    return len(live)
+
+
 def verify_artwork(archive,spec,parts):
     from pathlib import Path
     files={}
@@ -803,8 +1101,13 @@ def verify_artwork(archive,spec,parts):
         if status == "invalid" or (status == "empty" and not no_drill):
             diagnostics.append(["invalid_drill_file", entry.filename])
     for side,ext in [("top",".gtp"),("bottom",".gbp")]:
-        openings=sum(g["flash"]+g["region"] for f in files.get(ext,[])
-                     for g in [gerber_graphics(archive.read(f))])
+        layers_on_side = files.get(ext, [])
+        try:
+            require(len(layers_on_side) <= 1, "paste_geometry_indeterminate")
+            openings = paste_openings(archive.read(layers_on_side[0])) if layers_on_side else 0
+        except ValueError as exc:
+            issues.append(["paste_geometry_indeterminate", side, str(exc)])
+            continue
         counts = {"expected":expected[side], "observed":openings}
         if openings<expected[side]:
             issues.append(["missing_paste_aperture",side,counts])
@@ -1426,8 +1729,24 @@ def parse_net_pairs(spec, error_msg):
     return pairs
 
 
+def read_netlist(path):
+    path = Path(path).resolve()
+    raw = path.read_bytes()
+    data = decode_json(raw)
+    if isinstance(data, dict) and ("rea_handoff_version" in data or
+            {"net_groups", "quarantined_continuity_pairs"} <= data.keys()):
+        require(data.get("rea_handoff_version") == 1 and path.name == "reconstructed-netlist.json"
+                and path.parent.name == "derived", "current reverse case export required")
+        receipt = read_json(path.with_name("netlist-handoff.json"))
+        dossier = path.parent.parent / "hardware-dossier.json"
+        require(receipt.get("netlist_sha256") == sha256(raw).hexdigest()
+                and receipt.get("dossier_sha256") == sha256(dossier.read_bytes()).hexdigest(),
+                "stale reverse netlist handoff")
+    return parse_netlist_graph(data)
+
+
 def netlist(a):
-    parts, nets, owners = parse_netlist_graph(read_json(a.netlist))
+    parts, nets, owners = read_netlist(a.netlist)
     issues = []
     prefixes = tuple(p.strip() for p in (a.allow_single_pin_prefix or "").split(",") if p.strip())
     for name,pins in nets.items():
@@ -1483,7 +1802,7 @@ def netlist(a):
         if any(frozenset((x,y)) not in allowed for x in group for y in bridges[x]):
             issues.append(["unapproved_bridged_domain",sorted(group)])
     if getattr(a, "reference_netlist", None):
-        ref_parts, ref_nets, ref_owners = parse_netlist_graph(read_json(a.reference_netlist))
+        ref_parts, ref_nets, ref_owners = read_netlist(a.reference_netlist)
         waived_diffs = parse_net_pairs(getattr(a, "allow_reference_diff", None), "invalid reference diff pair")
         ref_grouped = passive_pair_counts(ref_parts, ref_owners)
         cur_grouped = passive_pair_counts(parts, owners)
@@ -1506,6 +1825,630 @@ def netlist(a):
             if ref_cnt != cur_cnt:
                 issues.append(["reference_passive_mismatch", sorted(pair), fmt(ref_cnt), fmt(cur_cnt)])
     return {"ok": not issues, "issues": issues, "bridged_domains": groups, "unmatched_reference_pairs":unmatched if getattr(a,"reference_netlist",None) else []}
+
+
+SCH_FANOUT_VECTORS = {0: (1, 0), 90: (0, 1), 180: (-1, 0), 270: (0, -1)}
+SCH_GROUND_RE = re.compile(r"^(?:[ADPS]?GND\d*|GND_[A-Z0-9_]+|[AD]?VSS\d*|EARTH|CHASSIS)$", re.I)
+SCH_POWER_RE = re.compile(
+    r"^(?!.*_(?:DET|SENSE|EN|PG|GOOD|FLT|FAULT|OK|MON|FB|SW|COMP|CTRL|SEL)$)"
+    r"[+-]?(?:\d+(?:[._]\d+)?V\d*|V(?:CC|DD|BUS|IN|OUT|SYS|BAT|CORE|IO|REF|PP)[A-Z0-9_.]*|[ADPS]V(?:CC|DD)[A-Z0-9_.]*)$",
+    re.I,
+)
+
+
+def classify_schematic_net(name, power_set, ground_set, signal_set):
+    upper = name.strip().upper()
+    if name in ground_set or upper in ground_set or SCH_GROUND_RE.fullmatch(name.strip()):
+        return "ground"
+    if name in signal_set or upper in signal_set:
+        return "signal"
+    if name in power_set or upper in power_set or SCH_POWER_RE.fullmatch(name.strip()):
+        return "power"
+    return "signal"
+
+
+def sch_pt(x, y):
+    return (round(float(finite(x)), 3), round(float(finite(y)), 3))
+
+
+def sch_norm_angle(value):
+    deg = finite(value)
+    rounded = round(deg)
+    require(abs(deg - rounded) <= 1e-6 and rounded % 90 == 0, "schematic angle must be a multiple of 90")
+    return rounded % 360
+
+
+def sch_point_on_orth_seg(pt, a, b, tol=1e-3):
+    px, py = pt
+    ax, ay = a
+    bx, by = b
+    if abs(ax - bx) <= tol:
+        lo, hi = (ay, by) if ay <= by else (by, ay)
+        return abs(px - ax) <= tol and lo + tol < py < hi - tol
+    if abs(ay - by) <= tol:
+        lo, hi = (ax, bx) if ax <= bx else (bx, ax)
+        return abs(py - ay) <= tol and lo + tol < px < hi - tol
+    return False
+
+
+def sch_rects_overlap(a, b, tol=1e-3):
+    return (a[0] < b[2] - tol and b[0] < a[2] - tol
+            and a[1] < b[3] - tol and b[1] < a[3] - tol)
+
+
+def sch_seg_hits_rect(a, b, rect, tol=1e-3):
+    x1, y1 = min(a[0], b[0]), min(a[1], b[1])
+    x2, y2 = max(a[0], b[0]), max(a[1], b[1])
+    return (x2 > rect[0] + tol and x1 < rect[2] - tol
+            and y2 > rect[1] + tol and y1 < rect[3] - tol)
+
+
+def sch_box_tuple(raw):
+    require(isinstance(raw, dict), "invalid bbox")
+    x1 = finite(raw["min_x"])
+    y1 = finite(raw["min_y"])
+    x2 = finite(raw["max_x"])
+    y2 = finite(raw["max_y"])
+    require(x2 >= x1 and y2 >= y1, "invalid bbox bounds")
+    return (x1, y1, x2, y2)
+
+
+def sch_symbol_label_box(sym):
+    text = sym["net"]
+    w = max(len(text) * 4.2, 6.0)
+    h = 5.5
+    sx, sy = sym["x"], sym["y"]
+    rot = sym["rotation"]
+    if sym["kind"] == "netflag":
+        is_gnd = sym["sub_type"] in ("Ground", "AnalogGround", "ProtectGround")
+        offset = 19.0 if is_gnd else 10.0
+        stem_dir = ((270 if is_gnd else 90) + rot) % 360
+    else:
+        offset = 22.0
+        stem_dir = rot
+    if stem_dir == 0:
+        return (sx + offset, sy - h / 2, sx + offset + w, sy + h / 2)
+    if stem_dir == 180:
+        return (sx - offset - w, sy - h / 2, sx - offset, sy + h / 2)
+    if stem_dir == 90:
+        return (sx - w / 2, sy + offset, sx + w / 2, sy + offset + h)
+    return (sx - w / 2, sy - offset - h, sx + w / 2, sy - offset)
+
+
+def sch_text_box(item):
+    if item.get("bbox") is not None:
+        return sch_box_tuple(item["bbox"])
+    text = str(item.get("text", "")).strip()
+    size = float(finite(item.get("font_size", 10)))
+    scale = min(max(size, 4.0), 24.0) * 0.55
+    w = max(len(text) * scale, 4.0)
+    h = max(scale * 1.05, 4.0)
+    rot = sch_norm_angle(item.get("rotation", 0))
+    if rot in (90, 270):
+        w, h = h, w
+    x = float(finite(item["x"]))
+    y = float(finite(item["y"]))
+    return (x - w / 2, y - h / 2, x + w / 2, y + h / 2)
+
+
+def parse_expected_pin_nets(data):
+    require(isinstance(data, dict) and data, "invalid expected netlist")
+    if "components" in data or ("parts" in data and "nets" in data):
+        parts, _, owners = parse_netlist_graph(data)
+        expected = {}
+        for ref, item in parts.items():
+            if isinstance(item, dict) and isinstance(item.get("pinInfoMap"), dict):
+                for p in item["pinInfoMap"].values():
+                    expected[(ref, str(p["number"]))] = str(p.get("net") or "").strip()
+        for key, net in owners.items():
+            expected[key] = net
+        return set(parts), expected
+    refs = set()
+    expected = {}
+    for ref, spec in data.items():
+        require(isinstance(ref, str) and ref.strip() and isinstance(spec, dict)
+                and isinstance(spec.get("nets"), dict), "invalid expected netlist entry")
+        refs.add(ref)
+        for pin_num, net_name in spec["nets"].items():
+            val = str(net_name or "").strip()
+            expected[(ref, str(pin_num))] = "" if val.upper() in ("NC", "DNC") else val
+    require(expected, "empty expected netlist")
+    return refs, expected
+
+
+def schematic(a, *, lock_path=SKILL_ROOT/"ours/official.lock"):
+    data = read_json(a.schematic)
+    require(isinstance(data, dict), "invalid schematic evidence")
+    locks = parse_lock(lock_path.read_bytes())
+    official_cache = resolve_official_cache(getattr(a, "official_dir", None))
+    subskill_spec = inspect_locked_subskill("easyeda-enhanced-schematic-skill", locks, official_cache)
+
+    issues = []
+    warnings = []
+    verified_subskill = None
+    try:
+        ext_sub = (unwrap_subskill_record(read_json(a.subskill_evidence), "easyeda-enhanced-schematic-skill")
+                   if getattr(a, "subskill_evidence", None) else None)
+        inline_raw = data.get("subskill") if "subskill" in data else data.get("subskills")
+        inline_sub = unwrap_subskill_record(inline_raw, "easyeda-enhanced-schematic-skill")
+        require(inline_sub is not None or ext_sub is not None,
+                "stage_4_subskill_evidence_required: load and execute locked easyeda-enhanced-schematic-skill/SKILL.md")
+        v_in = validate_stage4_subskill_record(inline_sub, subskill_spec, require_commit=True) if inline_sub is not None else None
+        v_ext = validate_stage4_subskill_record(ext_sub, subskill_spec, require_commit=True) if ext_sub is not None else None
+        if v_in and v_ext:
+            require(v_in == v_ext, "stage_4_subskill_evidence_conflict")
+        verified_subskill = v_ext or v_in
+    except (KeyError, ValueError, TypeError, OSError) as exc:
+        issues.append(["subskill_gate_failed", "easyeda-enhanced-schematic-skill", str(exc)])
+
+    if "erc" in data and data["erc"] is not None:
+        erc = data["erc"]
+        if erc is False or (isinstance(erc, list) and len(erc) > 0):
+            issues.append(["native_erc_failed", len(erc) if isinstance(erc, list) else "false"])
+
+    power_set = {str(s).strip() for s in data.get("power_nets", []) if str(s).strip()}
+    ground_set = {str(s).strip() for s in data.get("ground_nets", []) if str(s).strip()}
+    signal_set = {str(s).strip() for s in data.get("signal_nets", []) if str(s).strip()}
+
+    waivers = {}
+    raw_waivers = data.get("fanout_waivers") or {}
+    require(isinstance(raw_waivers, dict), "fanout_waivers must be an object")
+    for pin_id, wspec in raw_waivers.items():
+        require(isinstance(pin_id, str) and "." in pin_id and isinstance(wspec, dict), "invalid fanout_waivers entry")
+        wlen = float(finite(wspec.get("length_units")))
+        reason = wspec.get("reason")
+        require(wlen > 0 and clean_line(reason), f"invalid fanout waiver for {pin_id}")
+        waivers[pin_id] = {"length_units": wlen, "reason": reason}
+
+    raw_comps = data.get("components")
+    require(isinstance(raw_comps, list) and raw_comps, "missing schematic components")
+    comp_map = {}
+    comp_bodies = {}
+    pin_by_id = {}
+    pins_at_vertex = defaultdict(list)
+    nc_pins_at_vertex = defaultdict(list)
+    for comp in raw_comps:
+        require(isinstance(comp, dict) and isinstance(comp.get("ref"), str) and comp["ref"].strip(),
+                "invalid schematic component")
+        ref = comp["ref"].strip()
+        require(ref not in comp_map, f"duplicate schematic designator: {ref}")
+        cx, cy = float(finite(comp["x"])), float(finite(comp["y"]))
+        crot = sch_norm_angle(comp.get("rotation", 0))
+        raw_pins = comp.get("pins")
+        require(isinstance(raw_pins, list) and raw_pins, f"component_without_pins: {ref}")
+        parsed_pins = []
+        seen_pnums = set()
+        for p in raw_pins:
+            require(isinstance(p, dict) and str(p.get("number", "")).strip(), f"invalid pin on {ref}")
+            num = str(p["number"]).strip()
+            require(num not in seen_pnums, f"duplicate pin {ref}.{num}")
+            seen_pnums.add(num)
+            pt = sch_pt(p["x"], p["y"])
+            rot = sch_norm_angle(p.get("rotation", 0))
+            nc = bool(p.get("no_connect", False))
+            pin_id = f"{ref}.{num}"
+            rec = {"pin_id": pin_id, "ref": ref, "number": num, "name": str(p.get("name") or ""),
+                   "x": pt[0], "y": pt[1], "pt": pt, "rotation": rot, "no_connect": nc}
+            parsed_pins.append(rec)
+            pin_by_id[pin_id] = rec
+            if nc:
+                nc_pins_at_vertex[pt].append(rec)
+            else:
+                pins_at_vertex[pt].append(rec)
+        comp_map[ref] = {"ref": ref, "primitive_id": str(comp.get("primitive_id") or ""),
+                         "x": cx, "y": cy, "rotation": crot, "pins": parsed_pins}
+        if comp.get("body_bbox") is not None:
+            comp_bodies[ref] = sch_box_tuple(comp["body_bbox"])
+        elif comp.get("bbox") is not None:
+            bx1, by1, bx2, by2 = sch_box_tuple(comp["bbox"])
+            if bx2 - bx1 > 12.0 and by2 - by1 > 12.0:
+                comp_bodies[ref] = (bx1 + 6.0, by1 + 6.0, bx2 - 6.0, by2 - 6.0)
+        elif len(parsed_pins) >= 4:
+            pxs = [p["x"] for p in parsed_pins]
+            pys = [p["y"] for p in parsed_pins]
+            if max(pxs) - min(pxs) > 12.0 and max(pys) - min(pys) > 12.0:
+                comp_bodies[ref] = (min(pxs) + 4.0, min(pys) + 4.0, max(pxs) - 4.0, max(pys) - 4.0)
+
+    for ref_a, ref_b in combinations(sorted(comp_bodies), 2):
+        if sch_rects_overlap(comp_bodies[ref_a], comp_bodies[ref_b]):
+            issues.append(["component_overlap", ref_a, ref_b])
+
+    raw_syms = data.get("net_symbols") or []
+    require(isinstance(raw_syms, list), "net_symbols must be a list")
+    symbols = []
+    syms_at_vertex = defaultdict(list)
+    for idx, s in enumerate(raw_syms):
+        require(isinstance(s, dict), "invalid net_symbol")
+        sid = str(s.get("id") or f"sym_{idx}")
+        kind = str(s.get("kind") or "").strip()
+        require(kind in ("netflag", "netport", "offPageConnector"), f"invalid net_symbol kind: {kind}")
+        sub_type = str(s.get("sub_type") or ("BI" if kind != "netflag" else "Power")).strip()
+        snet = str(s.get("net") or "").strip()
+        require(bool(snet), f"net_symbol missing net: {sid}")
+        pt = sch_pt(s["x"], s["y"])
+        srot = sch_norm_angle(s.get("rotation", 0))
+        rec = {"id": sid, "label_id": f"{sid}:{snet}", "kind": kind, "sub_type": sub_type,
+               "net": snet, "x": pt[0], "y": pt[1], "pt": pt, "rotation": srot,
+               "bbox": sch_box_tuple(s["bbox"]) if s.get("bbox") is not None else None}
+        symbols.append(rec)
+        syms_at_vertex[pt].append(rec)
+
+    raw_wires = data.get("wires") or []
+    require(isinstance(raw_wires, list), "wires must be a list")
+    raw_segments = []
+    wire_vertices = set()
+    for w_idx, w in enumerate(raw_wires):
+        require(isinstance(w, dict), "invalid wire entry")
+        wid = str(w.get("id") or f"wire_{w_idx}")
+        wnet = str(w.get("net") or "").strip()
+        raw_line = w.get("line")
+        require(isinstance(raw_line, list) and raw_line, f"missing polyline on {wid}")
+        polylines = raw_line if isinstance(raw_line[0], list) else [raw_line]
+        for poly in polylines:
+            require(isinstance(poly, list) and len(poly) >= 4 and len(poly) % 2 == 0,
+                    f"invalid polyline coordinates on {wid}")
+            pts = [sch_pt(poly[k], poly[k + 1]) for k in range(0, len(poly), 2)]
+            for u, v in zip(pts, pts[1:]):
+                wire_vertices.add(u)
+                wire_vertices.add(v)
+                if dist(u, v) <= 1e-3:
+                    issues.append(["degenerate_wire", wid, list(u)])
+                    continue
+                if abs(u[0] - v[0]) > 1e-3 and abs(u[1] - v[1]) > 1e-3:
+                    issues.append(["non_orthogonal_wire", wid, [u[0], u[1], v[0], v[1]]])
+                    continue
+                raw_segments.append((u, v, wid, wnet))
+
+    for pin in pin_by_id.values():
+        if pin["no_connect"]:
+            if pin["pt"] in wire_vertices or pin["pt"] in syms_at_vertex or any(
+                    sch_point_on_orth_seg(pin["pt"], u, v) for u, v, _, _ in raw_segments):
+                issues.append(["nc_pin_wired", pin["pin_id"]])
+            continue
+        if pin["pt"] not in wire_vertices:
+            if any(sch_point_on_orth_seg(pin["pt"], u, v) for u, v, _, _ in raw_segments):
+                issues.append(["pin_on_wire_midsegment", pin["pin_id"]])
+            elif pin["pt"] in syms_at_vertex:
+                issues.append(["symbol_directly_on_pin", pin["pin_id"]])
+            else:
+                issues.append(["unconnected_pin", pin["pin_id"]])
+
+    split_candidates = set(wire_vertices) | set(syms_at_vertex)
+    adj = defaultdict(set)
+    vertex_wire_nets = defaultdict(set)
+    seen_undirected = set()
+    for u, v, wid, wnet in raw_segments:
+        internal = [pt for pt in split_candidates if pt != u and pt != v and sch_point_on_orth_seg(pt, u, v)]
+        internal.sort(key=lambda p: (abs(p[0] - u[0]) + abs(p[1] - u[1])))
+        chain = [u, *internal, v]
+        for a_pt, b_pt in zip(chain, chain[1:]):
+            if dist(a_pt, b_pt) <= 1e-3:
+                continue
+            edge_key = (a_pt, b_pt) if a_pt <= b_pt else (b_pt, a_pt)
+            if wnet:
+                vertex_wire_nets[a_pt].add(wnet)
+                vertex_wire_nets[b_pt].add(wnet)
+            if edge_key not in seen_undirected:
+                seen_undirected.add(edge_key)
+                adj[a_pt].add(b_pt)
+                adj[b_pt].add(a_pt)
+
+    for sym in symbols:
+        if sym["pt"] not in adj:
+            issues.append(["floating_net_symbol", sym["label_id"], {"net": sym["net"], "at": [sym["x"], sym["y"]]}])
+
+    visited_vertices = set()
+    clusters = []
+    for start_v in sorted(adj):
+        if start_v in visited_vertices:
+            continue
+        comp_vs = set()
+        queue = [start_v]
+        visited_vertices.add(start_v)
+        while queue:
+            cur = queue.pop()
+            comp_vs.add(cur)
+            for nxt in adj[cur]:
+                if nxt not in visited_vertices:
+                    visited_vertices.add(nxt)
+                    queue.append(nxt)
+        edges_in_cluster = []
+        for u in sorted(comp_vs):
+            for v in sorted(adj[u]):
+                if u < v:
+                    edges_in_cluster.append((u, v))
+        c_pins = [p for v in sorted(comp_vs) for p in pins_at_vertex.get(v, ())]
+        c_syms = [s for v in sorted(comp_vs) for s in syms_at_vertex.get(v, ())]
+        declared_nets = sorted({n for v in comp_vs for n in vertex_wire_nets.get(v, ())}
+                               | {s["net"] for s in c_syms if s["net"]})
+        clusters.append({
+            "vertices": comp_vs,
+            "edges": edges_in_cluster,
+            "pins": c_pins,
+            "symbols": c_syms,
+            "declared_nets": declared_nets,
+        })
+
+    def valid_symbol_for_net(sym, net_role):
+        if net_role == "ground":
+            return sym["kind"] == "netflag" and sym["sub_type"] in ("Ground", "AnalogGround", "ProtectGround")
+        if net_role == "power":
+            return sym["kind"] == "netflag" and sym["sub_type"] == "Power"
+        return sym["kind"] in ("netport", "offPageConnector")
+
+    def expected_symbol_label(net_role):
+        if net_role == "ground":
+            return "NetFlag:Ground"
+        if net_role == "power":
+            return "NetFlag:Power"
+        return "NetPort"
+
+    def valid_symbol_rotation(sym, outward_rot):
+        srot = sym["rotation"]
+        if sym["kind"] in ("netport", "offPageConnector"):
+            return srot == outward_rot
+        if srot == outward_rot:
+            return True
+        if sym["sub_type"] == "Power":
+            return (outward_rot == 90 and srot == 0) or srot == (outward_rot - 90) % 360
+        return (outward_rot == 270 and srot == 0) or srot == (outward_rot + 90) % 360
+
+    canvas_pin_nets = {}
+    clusters_by_net = defaultdict(list)
+    standard_fanout_count = 0
+    local_entity_clusters = 0
+    local_entity_pins = 0
+
+    for c_idx, cluster in enumerate(clusters):
+        c_pins = cluster["pins"]
+        c_syms = cluster["symbols"]
+        d_nets = cluster["declared_nets"]
+        if len(d_nets) > 1:
+            issues.append(["shorted_nets_on_wire", d_nets])
+        c_net = d_nets[0] if d_nets else f"__unnamed_cluster_{c_idx}"
+        cluster["net"] = c_net
+        if d_nets:
+            clusters_by_net[c_net].append(cluster)
+
+        pin_refs_in_cluster = {p["ref"] for p in c_pins}
+        for u, v in cluster["edges"]:
+            for ref, body in comp_bodies.items():
+                if ref in pin_refs_in_cluster and (u in {p["pt"] for p in comp_map[ref]["pins"]}
+                                                   or v in {p["pt"] for p in comp_map[ref]["pins"]}):
+                    # Still catch a wire that tunnels straight through its own component body.
+                    mid = ((u[0] + v[0]) / 2, (u[1] + v[1]) / 2)
+                    if not (body[0] + 1e-3 < mid[0] < body[2] - 1e-3 and body[1] + 1e-3 < mid[1] < body[3] - 1e-3):
+                        continue
+                if sch_seg_hits_rect(u, v, body):
+                    issues.append(["wire_crosses_component", ref, [list(u), list(v)]])
+
+        deg1 = [v for v in sorted(cluster["vertices"]) if len(adj[v]) == 1]
+        pin_pts = {p["pt"] for p in c_pins}
+        sym_pts = {s["pt"] for s in c_syms}
+        for v in deg1:
+            if v not in pin_pts and v not in sym_pts:
+                if len(c_pins) == 1 and len(c_syms) == 0:
+                    issues.append(["fanout_missing_symbol", c_pins[0]["pin_id"],
+                                   {"net": d_nets[0] if d_nets else "", "endpoint": list(v)}])
+                else:
+                    issues.append(["dangling_wire_endpoint", d_nets[0] if d_nets else "unnamed", {"endpoint": list(v)}])
+
+        for sym in c_syms:
+            role = classify_schematic_net(sym["net"], power_set, ground_set, signal_set)
+            if not valid_symbol_for_net(sym, role):
+                issues.append(["wrong_net_symbol_type", sym["label_id"],
+                               {"net": sym["net"], "expected": expected_symbol_label(role),
+                                "observed": f"{sym['kind']}:{sym['sub_type']}"}])
+
+        for p in c_pins:
+            canvas_pin_nets[(p["ref"], p["number"])] = c_net
+
+        if len(c_pins) == 0:
+            issues.append(["orphan_wire", d_nets[0] if d_nets else "unnamed"])
+            continue
+
+        if len(c_pins) == 1:
+            standard_fanout_count += 1
+            pin = c_pins[0]
+            pin_id = pin["pin_id"]
+            waiver = waivers.get(pin_id)
+            expected_len = waiver["length_units"] if waiver else 10.0
+            if waiver:
+                warnings.append(["fanout_length_waived", pin_id, waiver])
+            total_len = sum(dist(u, v) for u, v in cluster["edges"])
+            other_ends = [v for v in deg1 if v != pin["pt"]]
+            ux, uy = SCH_FANOUT_VECTORS[pin["rotation"]]
+            straight_ok = False
+            tip = None
+            if len(other_ends) == 1 and all(len(adj[v]) <= 2 for v in cluster["vertices"]):
+                tip = other_ends[0]
+                dx, dy = tip[0] - pin["x"], tip[1] - pin["y"]
+                span = math.hypot(dx, dy)
+                if span > 1e-3 and abs(span - total_len) <= 1e-2:
+                    if abs(dx / span - ux) <= 1e-3 and abs(dy / span - uy) <= 1e-3:
+                        straight_ok = True
+            if not straight_ok:
+                issues.append(["fanout_wrong_direction", pin_id,
+                               {"expected_rotation": pin["rotation"], "pin": [pin["x"], pin["y"]],
+                                "endpoints": [list(v) for v in other_ends]}])
+            if abs(total_len - expected_len) > 1e-2:
+                issues.append(["fanout_length_deviation", pin_id,
+                               {"observed_units": round(total_len, 3), "expected_units": expected_len,
+                                "net": d_nets[0] if d_nets else ""}])
+            if len(c_syms) > 1:
+                issues.append(["fanout_multiple_symbols", pin_id])
+            elif len(c_syms) == 1:
+                sym = c_syms[0]
+                if tip is None or dist(sym["pt"], tip) > 1e-3:
+                    issues.append(["fanout_symbol_not_at_tip", pin_id, {"symbol": sym["label_id"]}])
+                elif not valid_symbol_rotation(sym, pin["rotation"]):
+                    issues.append(["symbol_wrong_rotation", pin_id,
+                                   {"symbol": sym["label_id"], "expected_pin_rotation": pin["rotation"],
+                                    "observed": sym["rotation"]}])
+        else:
+            local_entity_clusters += 1
+            local_entity_pins += len(c_pins)
+            if d_nets:
+                role = classify_schematic_net(c_net, power_set, ground_set, signal_set)
+                if role in ("power", "ground") and not c_syms:
+                    issues.append(["missing_power_or_ground_flag", c_net,
+                                   {"pins": sorted(p["pin_id"] for p in c_pins)}])
+            for sym in c_syms:
+                if len(adj[sym["pt"]]) == 1:
+                    nbr = next(iter(adj[sym["pt"]]))
+                    dx, dy = sym["x"] - nbr[0], sym["y"] - nbr[1]
+                    span = math.hypot(dx, dy)
+                    if span > 1e-3:
+                        branch_rot = next((r for r, (vx, vy) in SCH_FANOUT_VECTORS.items()
+                                           if abs(dx / span - vx) <= 1e-3 and abs(dy / span - vy) <= 1e-3), None)
+                        if branch_rot is not None and not valid_symbol_rotation(sym, branch_rot):
+                            issues.append(["symbol_wrong_rotation", sym["label_id"],
+                                           {"expected_branch_rotation": branch_rot, "observed": sym["rotation"]}])
+
+    for net_name, net_clusters in sorted(clusters_by_net.items()):
+        if len(net_clusters) >= 2:
+            for cl in net_clusters:
+                if not cl["symbols"]:
+                    issues.append(["missing_cross_cluster_symbol", net_name,
+                                   {"pins": sorted(p["pin_id"] for p in cl["pins"])}])
+
+    # Text collision checks (explicit texts + synthesized NetFlag/NetPort labels when absent).
+    raw_texts = data.get("texts") or []
+    require(isinstance(raw_texts, list), "texts must be a list")
+    text_entries = []
+    explicit_symbol_owners = set()
+    for t_idx, item in enumerate(raw_texts):
+        require(isinstance(item, dict), "invalid text entry")
+        txt = str(item.get("text") or "").strip()
+        if not txt:
+            continue
+        tid = str(item.get("id") or f"text_{t_idx}")
+        kind = str(item.get("kind") or "free_text")
+        owner_id = str(item.get("owner_id") or "")
+        owner_ref = str(item.get("owner_ref") or "")
+        if kind == "symbol_label" and owner_id:
+            explicit_symbol_owners.add(owner_id)
+        text_entries.append({
+            "id": tid,
+            "kind": kind,
+            "owner_id": owner_id,
+            "owner_ref": owner_ref,
+            "text": txt,
+            "box": sch_text_box(item),
+        })
+    for sym in symbols:
+        if sym["id"] not in explicit_symbol_owners:
+            text_entries.append({
+                "id": f"label:{sym['id']}",
+                "kind": "symbol_label",
+                "owner_id": sym["id"],
+                "owner_ref": "",
+                "text": sym["net"],
+                "box": sch_symbol_label_box(sym),
+            })
+
+    for left, right in combinations(text_entries, 2):
+        if left["owner_id"] and left["owner_id"] == right["owner_id"] and left["text"] == right["text"]:
+            continue
+        if sch_rects_overlap(left["box"], right["box"]):
+            issues.append(["text_overlap", left["id"], right["id"],
+                           {"left": left["text"], "right": right["text"]}])
+
+    for entry in text_entries:
+        for ref, body in comp_bodies.items():
+            if entry["owner_ref"] == ref:
+                continue
+            if sch_rects_overlap(entry["box"], body):
+                issues.append(["text_overlaps_component", entry["id"], ref, {"text": entry["text"]}])
+
+    # Reloaded netlist & optional expected netlist consistency checks.
+    ext_netlist = read_json(a.netlist) if getattr(a, "netlist", None) else None
+    inline_netlist = data.get("netlist")
+    if isinstance(inline_netlist, str):
+        inline_netlist = decode_json(inline_netlist)
+    if inline_netlist is None and ext_netlist is None:
+        issues.append(["missing_reloaded_netlist"])
+    else:
+        if inline_netlist is not None and ext_netlist is not None:
+            p1, _, o1 = parse_netlist_graph(inline_netlist)
+            p2, _, o2 = parse_netlist_graph(ext_netlist)
+            if set(p1) != set(p2) or o1 != o2:
+                issues.append(["conflicting_netlist_inputs"])
+        active_netlist = ext_netlist if ext_netlist is not None else inline_netlist
+        nl_parts, nl_nets, nl_owners = parse_netlist_graph(active_netlist)
+        canvas_refs = set(comp_map)
+        nl_refs = set(nl_parts)
+        for missing_ref in sorted(canvas_refs - nl_refs):
+            issues.append(["netlist_missing_component", missing_ref])
+        for extra_ref in sorted(nl_refs - canvas_refs):
+            issues.append(["netlist_extra_component", extra_ref])
+
+        auto_net_groups = defaultdict(set)
+        for _, pin in sorted(pin_by_id.items()):
+            ref, num = pin["ref"], pin["number"]
+            nl_net = nl_owners.get((ref, num), "")
+            if pin["no_connect"]:
+                if nl_net:
+                    issues.append(["netlist_pin_mismatch", pin["pin_id"], {"canvas": "", "netlist": nl_net}])
+                continue
+            c_net = canvas_pin_nets.get((ref, num), "")
+            if c_net.startswith("__unnamed_cluster_"):
+                if not nl_net:
+                    issues.append(["netlist_pin_mismatch", pin["pin_id"], {"canvas": c_net, "netlist": ""}])
+                else:
+                    auto_net_groups[c_net].add(nl_net)
+            elif c_net != nl_net:
+                issues.append(["netlist_pin_mismatch", pin["pin_id"], {"canvas": c_net, "netlist": nl_net}])
+        for c_token, mapped in sorted(auto_net_groups.items()):
+            if len(mapped) != 1:
+                issues.append(["netlist_unnamed_cluster_mismatch", c_token, sorted(mapped)])
+            else:
+                nl_name = next(iter(mapped))
+                canvas_group = {k for k, v in canvas_pin_nets.items() if v == c_token}
+                if nl_nets[nl_name] != canvas_group:
+                    issues.append(["netlist_unnamed_cluster_leak", nl_name])
+
+        prefixes = tuple(p.strip() for p in (getattr(a, "allow_single_pin_prefix", None) or "").split(",") if p.strip())
+        for name, pins in sorted(nl_nets.items()):
+            if len(pins) == 1 and not name.startswith(prefixes):
+                issues.append(["single_pin_net", name])
+        for x, y in combinations(sorted(nl_nets), 2):
+            if min(len(nl_nets[x]), len(nl_nets[y])) == 1 and near(x, y):
+                issues.append(["near_miss_net_typo", x, y])
+
+    expected_src = (read_json(a.expected_netlist) if getattr(a, "expected_netlist", None)
+                    else data.get("expected_netlist"))
+    if expected_src is not None:
+        exp_refs, exp_pins = parse_expected_pin_nets(expected_src)
+        for missing_ref in sorted(exp_refs - set(comp_map)):
+            issues.append(["expected_component_missing", missing_ref])
+        for (ref, num), exp_net in sorted(exp_pins.items()):
+            pin = pin_by_id.get(f"{ref}.{num}")
+            if pin is None:
+                issues.append(["expected_pin_missing", f"{ref}.{num}"])
+                continue
+            obs_net = "" if pin["no_connect"] else canvas_pin_nets.get((ref, num), "")
+            if obs_net.startswith("__unnamed_cluster_") and (inline_netlist is not None or ext_netlist is not None):
+                obs_net = nl_owners.get((ref, num), "")
+            if obs_net != exp_net:
+                issues.append(["expected_netlist_mismatch", f"{ref}.{num}",
+                               {"expected": exp_net, "observed": obs_net}])
+
+    return {
+        "ok": not issues,
+        "issues": issues,
+        "warnings": warnings,
+        "verified_subskill": verified_subskill,
+        "summary": {
+            "components": len(comp_map),
+            "pins": len(pin_by_id),
+            "net_symbols": len(symbols),
+            "wire_clusters": len(clusters),
+            "standard_fanout_pins": standard_fanout_count,
+            "local_entity_clusters": local_entity_clusters,
+            "local_entity_pins": local_entity_pins,
+        },
+    }
 
 
 def components(board):
@@ -1968,8 +2911,9 @@ def main():
     parser = JsonParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, handler, required, optional in (
-        ("check-approval",approval,"project stage input-file","input-tag repair-quote enet-file approvals routing-plan placement-baseline delegation-file historical-delegation-file"),
+        ("check-approval",approval,"project stage input-file","input-tag repair-quote enet-file approvals routing-plan placement-baseline delegation-file historical-delegation-file subskill-evidence official-dir"),
         ("slice-pdf",slice_pdf,"pdf out-dir vendor mpn package","pages"),
+        ("check-schematic",schematic,"schematic","netlist expected-netlist subskill-evidence official-dir allow-single-pin-prefix out-report"),
         ("check-netlist",netlist,"netlist","allow-single-pin-prefix allow-bridged-pair reference-netlist reference-net-map allow-reference-diff"),
         ("check-placement",placement,"current","locked-baseline ratsnest-eval"),
         ("check-copper",copper,"board",""),

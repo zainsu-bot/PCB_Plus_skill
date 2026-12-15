@@ -101,13 +101,20 @@ class Checks(unittest.TestCase):
         ):
             with self.subTest(stage=stage,quote=quote):
                 row=dict(start,stage=stage,quote=quote)
+                locks_for_row=dict(start["official"])
+                if stage in ("4","5"):
+                    req_sub=verify.STAGE_REQUIRED_SUBSKILLS[stage]
+                    with self.assertRaisesRegex(ValueError,f"stage_{stage}_missing_official_subskill"):
+                        verify.validate_entry(row,dict(locks_for_row,**{req_sub:"c"*40}))
+                    locks_for_row[req_sub]="c"*40
+                    row["official"]=dict(locks_for_row)
                 if stage=="8":
                     row["input"]+=";routing-plan-sha256:"+"a"*64
                 if ok:
-                    verify.validate_entry(row,start["official"])
+                    verify.validate_entry(row,locks_for_row)
                 else:
                     with self.assertRaisesRegex(ValueError,"invalid start quote"):
-                        verify.validate_entry(row,start["official"])
+                        verify.validate_entry(row,locks_for_row)
         args.stage="3"
         args.input_tag="project-sha256"
         check([start],False)
@@ -1082,7 +1089,7 @@ class Checks(unittest.TestCase):
         spec={"stackup":[1,2],"components":{"J1":{"bom_exclude":True},
               "U1":dict(x_mm=0,y_mm=0,side="top",asymmetric=True,pin1_rotation=90,
                         smd_pads={"top":1},mpn="ABC",lcsc="C1")}}
-        artwork={".gko":"%MOMM*%%ADD10C,0.15*%D10*X0Y0D02*X50Y0D01*X50Y50D01*X0Y0D01*", ".drl":"M48\nMETRIC\nT01C0.3\n%\nT01\nX1Y1\nM30", ".gtl":"X1Y1D03*",".gbl":"X1Y1D03*",".gtp":"X2Y2D03*"}
+        artwork={".gko":"%MOMM*%%ADD10C,0.15*%D10*X0Y0D02*X50Y0D01*X50Y50D01*X0Y0D01*", ".drl":"M48\nMETRIC\nT01C0.3\n%\nT01\nX1Y1\nM30", ".gtl":"X1Y1D03*",".gbl":"X1Y1D03*",".gtp":"%MOMM*%%ADD10C,0.1*%D10*X20000Y20000D03*"}
         bom=self.root/"bom.csv"
         bom.write_text("位号\t制造商料号\t供应商料号\nU1,\tABC\tC1\n",encoding="utf-16-le")
         cpl=self.root/"cpl.csv"
@@ -1095,6 +1102,23 @@ class Checks(unittest.TestCase):
                     z.writestr("board"+ext,graphics if ext==".drl" else "%FSLAX25Y25*%\n"+graphics+"\nM02*")
             return self.cli("check-fab",ok,gerber=archive,bom=bom,cpl=cpl,spec=self.data("spec",spec),**extra)
         report=self.root/"verification.json"
+        single = artwork[".gtp"]
+        second = "X40000Y40000D03*"
+        first = "X20000Y20000D03*"
+        spec["components"]["U1"]["smd_pads"]["top"] = 2
+        for tail, count in (("", 2), ("%LPC*%"+first, 1), ("%LPC*%"+first+second, 0),
+                            ("%LPC*%"+first+second+"%LPD*%"+first+second, 2)):
+            with self.subTest(paste=tail):
+                artwork[".gtp"] = single + second + tail
+                result = check(count == 2)
+                if count < 2:
+                    self.assertIn(["missing_paste_aperture", "top", {"expected":2, "observed":count}],
+                                  result["issues"])
+        for unsupported in ("%LPC*%X21000Y20000D03*", "%LR45*%", "%LPC*%X30000Y20000D01*"):
+            artwork[".gtp"] = single + second + unsupported
+            self.assertEqual(check(False)["issues"][0][:2], ["paste_geometry_indeterminate", "top"])
+        artwork[".gtp"] = single
+        spec["components"]["U1"]["smd_pads"]["top"] = 1
         check(True,out_report=report)
         self.assertTrue(json.loads(report.read_bytes())["ok"])
         spec["components"]["U1"].pop("lcsc")
@@ -1108,9 +1132,9 @@ class Checks(unittest.TestCase):
         spec["components"]["U1"].pop("no_lcsc_reason")
         spec["components"]["U1"]["lcsc"]="C1"
         bom.write_text("位号\t制造商料号\t供应商料号\nU1,\tABC\tC1\n",encoding="utf-16-le")
-        artwork[".gtp"]+="X3Y3D03*"
+        artwork[".gtp"]+="X40000Y40000D03*"
         self.assertEqual(check(True)["warnings"],[["paste_aperture_excess","top",{"observed":2,"expected":1}]])
-        artwork[".gtp"]="X2Y2D03*"
+        artwork[".gtp"]="%MOMM*%%ADD10C,0.1*%D10*X20000Y20000D03*"
         artwork[".gbl"]=""
         self.assertIn("empty_copper_layer",check(False)["error"])
         check(False,allow_empty_copper=2)
@@ -1118,7 +1142,7 @@ class Checks(unittest.TestCase):
         artwork[".gbl"]="X1Y1D03*"
         artwork[".gtp"]=""
         self.assertEqual(check(False)["issues"][0][0],"missing_paste_aperture")
-        artwork[".gtp"]="X2Y2D03*"
+        artwork[".gtp"]="%MOMM*%%ADD10C,0.1*%D10*X20000Y20000D03*"
         cpl.write_text(good+"J1,顶层,0,0,0\n",encoding="utf8")
         self.assertIn(["cpl","J1","assembly_or_dnp"],check(False)["issues"])
         check(True,out_clean_cpl=self.root/"cpl.clean.csv")
@@ -1143,6 +1167,438 @@ class Checks(unittest.TestCase):
         result=self.cli("slice-pdf",pdf=pdf,out_dir=out,vendor="A",mpn="B",package="C",pages="1")
         self.assertEqual(result["pages"],[1])
         self.assertEqual({p.name for p in out.iterdir()},{"slices.pdf","slices_manifest.json","layout_rules.json","pin_truth.json"})
+
+    def _stage4_subskill_evidence(self):
+        locks = verify.parse_lock((ROOT / "ours/official.lock").read_bytes())
+        skill_md = (OFFICIAL / "easyeda-enhanced-schematic-skill/SKILL.md").resolve()
+        meta, _ = verify.parse_skill_frontmatter(skill_md.read_bytes())
+        return {
+            "path": str(skill_md),
+            "version": meta["version"],
+            "sha256": hashlib.sha256(skill_md.read_bytes()).hexdigest(),
+            "commit": locks["easyeda-enhanced-schematic-skill"],
+            "execution": {
+                "channel": "cli-invoke",
+                "fanout_offset_units": 10,
+                "power_symbol": "NetFlag:Power",
+                "ground_symbol": "NetFlag:Ground",
+                "signal_symbol": "NetPort:BI",
+            },
+        }
+
+    def test_stage4_and_stage5_subskill_gate(self):
+        project = self.data("hub.eprj2", {"sheet": "P1"})
+        freeze = self.data("freeze.json", {"U1": {"nets": {"1": "DM4"}}})
+        digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+        locks = verify.parse_lock((ROOT / "ours/official.lock").read_bytes())
+        partial_official = {k: locks[k] for k in ("easyeda-api-skill", "easyeda-cli-skill", "easyeda-client-cli")}
+        inputs = f"project-sha256:{digest(project)};sha256:{digest(freeze)}"
+        sub_ev = self._stage4_subskill_evidence()
+
+        # Exact multiport controller regression: stage 4 entry without easyeda-enhanced-schematic-skill in official.
+        skipped_official = dict(
+            stage="4", workflow="7step-v2", approver="user", at="2026-12-15T12:43:23+08:00",
+            project=str(project), official=partial_official, input=inputs,
+            quote="确认库冻结清单，可以开始：原理图绘制",
+        )
+        res = self.cli("check-approval", False, stage="4", project=project, input_file=freeze,
+                       approvals=self.data("ledger_skip.json", {"entries": [skipped_official]}))
+        self.assertIn("stage_4_missing_official_subskill: easyeda-enhanced-schematic-skill", res["error"])
+
+        # Locked in official, but SKILL.md was not loaded / no subskill execution evidence recorded.
+        with_lock_only = dict(skipped_official, official=dict(
+            partial_official, **{"easyeda-enhanced-schematic-skill": locks["easyeda-enhanced-schematic-skill"]}
+        ))
+        res = self.cli("check-approval", False, stage="4", project=project, input_file=freeze,
+                       approvals=self.data("ledger_no_ev.json", {"entries": [with_lock_only]}))
+        self.assertIn("stage_4_subskill_evidence_required", res["error"])
+
+        # Missing official sub-skill directory on disk blocks writing immediately.
+        empty_official = self.root / "empty_official"
+        empty_official.mkdir()
+        res = self.cli("check-approval", False, stage="4", project=project, input_file=freeze,
+                       official_dir=empty_official,
+                       approvals=self.data("ledger_no_dir.json", {"entries": [with_lock_only]}))
+        self.assertIn("missing_locked_subskill_dir", res["error"])
+
+        # Wrong version, wrong path, wrong sha256, or wrong fanout offset (e.g. 85) are all blocked.
+        for field, bad_val, expected_err in (
+            ("version", "0.9.0", "stage_4_subskill_version_mismatch"),
+            ("path", str(self.root / "wrong_SKILL.md"), "stage_4_subskill_path_mismatch"),
+            ("sha256", "0" * 64, "stage_4_subskill_sha256_mismatch"),
+        ):
+            tampered = dict(sub_ev, **{field: bad_val})
+            row = dict(with_lock_only, subskills={"easyeda-enhanced-schematic-skill": tampered})
+            res = self.cli("check-approval", False, stage="4", project=project, input_file=freeze,
+                           approvals=self.data(f"ledger_{field}.json", {"entries": [row]}))
+            self.assertIn(expected_err, res["error"])
+
+        bad_exec = dict(sub_ev, execution=dict(sub_ev["execution"], fanout_offset_units=85))
+        row_bad_exec = dict(with_lock_only, subskills={"easyeda-enhanced-schematic-skill": bad_exec})
+        res = self.cli("check-approval", False, stage="4", project=project, input_file=freeze,
+                       approvals=self.data("ledger_bad_offset.json", {"entries": [row_bad_exec]}))
+        self.assertIn("stage_4_subskill_offset_must_be_10", res["error"])
+
+        # Valid Stage 4 approval with inline subskills record and external --subskill-evidence.
+        good_row = dict(with_lock_only, subskills={"easyeda-enhanced-schematic-skill": sub_ev})
+        ev_file = self.data("subskill_ev.json", {"easyeda-enhanced-schematic-skill": sub_ev})
+        ok_res = self.cli("check-approval", True, stage="4", project=project, input_file=freeze,
+                          subskill_evidence=ev_file,
+                          approvals=self.data("ledger_ok4.json", {"entries": [good_row]}))
+        self.assertEqual(ok_res["verified_subskills"]["easyeda-enhanced-schematic-skill"]["version"], "1.2.0")
+        self.assertEqual(ok_res["verified_inputs"]["subskill-evidence"]["sha256"], digest(ev_file))
+
+        # Stage 5 requires easyeda-schematic-review-skill in official.
+        stage5_bad = dict(skipped_official, stage="5", quote="确认第 4 步自检通过，可以开始：原理图审查")
+        res5_bad = self.cli("check-approval", False, stage="5", project=project, input_file=freeze,
+                            approvals=self.data("ledger_bad5.json", {"entries": [stage5_bad]}))
+        self.assertIn("stage_5_missing_official_subskill: easyeda-schematic-review-skill", res5_bad["error"])
+        stage5_ok = dict(stage5_bad, official=dict(
+            partial_official, **{"easyeda-schematic-review-skill": locks["easyeda-schematic-review-skill"]}
+        ))
+        res5_ok = self.cli("check-approval", True, stage="5", project=project, input_file=freeze,
+                           approvals=self.data("ledger_ok5.json", {"entries": [stage5_ok]}))
+        self.assertEqual(res5_ok["verified_subskills"]["easyeda-schematic-review-skill"]["skill"],
+                         "easyeda-schematic-review-skill")
+
+    def _build_multiport_controller_fixture(self, *, stub_u1_left=10, stub_u1_right=10, stub_usba=10, bare_labels=False):
+        components = []
+        net_symbols = []
+        wires = []
+        pin_nets = {}
+        expected_freeze = {}
+        sym_seq = 0
+        wire_seq = 0
+
+        def add_wire(pts, net=""):
+            nonlocal wire_seq
+            wire_seq += 1
+            wires.append({"id": f"w{wire_seq}", "net": net, "line": [pts]})
+
+        def add_sym(kind, sub_type, net, x, y, rot):
+            nonlocal sym_seq
+            sym_seq += 1
+            net_symbols.append({
+                "id": f"s{sym_seq}", "kind": kind, "sub_type": sub_type,
+                "net": net, "x": x, "y": y, "rotation": rot,
+            })
+
+        def fanout(px, py, rot, net, length=10):
+            dx, dy = verify.SCH_FANOUT_VECTORS[rot]
+            tx, ty = px + dx * length, py + dy * length
+            add_wire([px, py, tx, ty], net)
+            if bare_labels:
+                return
+            if net == "GND":
+                srot = 0 if rot == 270 else (90 if rot == 0 else (270 if rot == 180 else rot))
+                add_sym("netflag", "Ground", net, tx, ty, srot)
+            elif net in ("5V", "VDD33", "VDD18"):
+                srot = 0 if rot == 90 else (270 if rot == 0 else (90 if rot == 180 else rot))
+                add_sym("netflag", "Power", net, tx, ty, srot)
+            else:
+                add_sym("netport", "BI", net, tx, ty, rot)
+
+        def record_comp(ref, x, y, pins, pin_net_map):
+            components.append({"ref": ref, "x": x, "y": y, "rotation": 0, "pins": pins})
+            expected_freeze[ref] = {"nets": {}}
+            for p in pins:
+                num = p["number"]
+                n = "" if p.get("no_connect") else pin_net_map[num]
+                pin_nets[(ref, num)] = n
+                expected_freeze[ref]["nets"][num] = "NC" if p.get("no_connect") else n
+
+        # U1: 16-pin controller (16 pins, left 1..8 at x=550, right 9..16 at x=670)
+        u1_nets = ["DM4", "DP4", "DM3", "DP3", "DM2", "DP2", "DM1", "DP1",
+                   "UP_DM", "UP_DP", "5V", "GND", "VDD33", "VDD18", "XOUT", "XIN"]
+        u1_pins, u1_map = [], {}
+        for idx, net in enumerate(u1_nets, 1):
+            px = 550 if idx <= 8 else 670
+            py = (805 - 10 * (idx - 1)) if idx <= 8 else (735 + 10 * (idx - 9))
+            rot = 180 if idx <= 8 else 0
+            u1_pins.append({"number": str(idx), "name": net, "x": px, "y": py, "rotation": rot, "no_connect": False})
+            u1_map[str(idx)] = net
+            fanout(px, py, rot, net, stub_u1_left if idx <= 8 else stub_u1_right)
+        record_comp("U1", 610, 770, u1_pins, u1_map)
+
+        # J1: USB-C with NC pins (A8/B8), direct local pull-down wire A5->R1.1 (CC1, 305 units),
+        # standard 10-unit fanouts on left pins, and local multi-pin shell ground bus on pins 1..4.
+        j1_left = [
+            ("A1B12", 825, "GND", False), ("A4B9", 815, "5V", False), ("B8", 805, "", True),
+            ("A5", 795, "CC1", False), ("B7", 785, "UP_DM", False), ("A6", 775, "UP_DP", False),
+            ("A7", 765, "UP_DM", False), ("B6", 755, "UP_DP", False), ("A8", 745, "", True),
+            ("B5", 735, "CC2", False), ("B4A9", 725, "5V", False), ("B1A12", 715, "GND", False),
+        ]
+        j1_pins, j1_map = [], {}
+        for num, py, net, nc in j1_left:
+            j1_pins.append({"number": num, "name": num, "x": 205, "y": py, "rotation": 180, "no_connect": nc})
+            if not nc:
+                j1_map[num] = net
+                if num != "A5":
+                    fanout(205, py, 180, net, 95 if bare_labels else 10)
+        for idx, py in enumerate([715, 725, 735, 745], 1):
+            j1_pins.append({"number": str(idx), "name": "EH", "x": 275, "y": py, "rotation": 0, "no_connect": False})
+            j1_map[str(idx)] = "GND"
+        add_wire([275, 745, 330, 745, 330, 680], "GND")
+        for py in (735, 725, 715):
+            add_wire([275, py, 330, py], "GND")
+        add_sym("netflag", "Ground", "GND", 330, 680, 0)
+        record_comp("J1", 240, 770, j1_pins, j1_map)
+
+        # R1 (local direct wire from J1.A5 on CC1, length = 65 + 240 = 305 units > 10) & R2 (standard fanout on CC2)
+        add_wire([205, 795, 140, 795, 140, 555], "CC1")
+        fanout(140, 515, 270, "GND", 10)
+        record_comp("R1", 140, 535, [
+            {"number": "1", "name": "1", "x": 140, "y": 555, "rotation": 90, "no_connect": False},
+            {"number": "2", "name": "2", "x": 140, "y": 515, "rotation": 270, "no_connect": False},
+        ], {"1": "CC1", "2": "GND"})
+
+        fanout(290, 555, 90, "CC2", 10)
+        fanout(290, 515, 270, "GND", 10)
+        record_comp("R2", 290, 535, [
+            {"number": "1", "name": "1", "x": 290, "y": 555, "rotation": 90, "no_connect": False},
+            {"number": "2", "name": "2", "x": 290, "y": 515, "rotation": 270, "no_connect": False},
+        ], {"1": "CC2", "2": "GND"})
+
+        # Y1 crystal + C5/C6 load caps: direct local entity solid wires (130+ units > 10) + NetPort branches
+        add_wire([590, 520, 475, 520, 475, 505], "XIN")
+        if bare_labels:
+            add_wire([475, 520, 410, 520], "XIN")
+        else:
+            add_wire([475, 520, 465, 520], "XIN")
+            add_sym("netport", "BI", "XIN", 465, 520, 180)
+        add_wire([650, 540, 765, 540, 765, 505], "XOUT")
+        if bare_labels:
+            add_wire([765, 540, 830, 540], "XOUT")
+        else:
+            add_wire([765, 540, 775, 540], "XOUT")
+            add_sym("netport", "BI", "XOUT", 775, 540, 0)
+        add_wire([590, 540, 560, 540, 560, 590, 690, 590, 690, 520, 650, 520], "GND")
+        add_wire([690, 520, 690, 445], "GND")
+        add_sym("netflag", "Ground", "GND", 690, 445, 0)
+        record_comp("Y1", 620, 530, [
+            {"number": "1", "name": "OSC1", "x": 590, "y": 520, "rotation": 180, "no_connect": False},
+            {"number": "2", "name": "GND", "x": 650, "y": 520, "rotation": 0, "no_connect": False},
+            {"number": "3", "name": "OSC2", "x": 650, "y": 540, "rotation": 0, "no_connect": False},
+            {"number": "4", "name": "GND", "x": 590, "y": 540, "rotation": 180, "no_connect": False},
+        ], {"1": "XIN", "2": "GND", "3": "XOUT", "4": "GND"})
+
+        for ref, cx, net in (("C5", 475, "XIN"), ("C6", 765, "XOUT")):
+            fanout(cx, 475, 270, "GND", 10)
+            record_comp(ref, cx, 490, [
+                {"number": "1", "name": "1", "x": cx, "y": 505, "rotation": 90, "no_connect": False},
+                {"number": "2", "name": "2", "x": cx, "y": 475, "rotation": 270, "no_connect": False},
+            ], {"1": net, "2": "GND"})
+
+        # R3 + D1 LED: direct local wire LED_A (45 units > 10, internal 2-pin net without redundant NetPort)
+        fanout(170, 320, 90, "5V", 10)
+        add_wire([170, 280, 170, 235], "LED_A")
+        fanout(170, 195, 270, "GND", 10)
+        record_comp("R3", 170, 300, [
+            {"number": "1", "name": "1", "x": 170, "y": 320, "rotation": 90, "no_connect": False},
+            {"number": "2", "name": "2", "x": 170, "y": 280, "rotation": 270, "no_connect": False},
+        ], {"1": "5V", "2": "LED_A"})
+        record_comp("D1", 170, 215, [
+            {"number": "1", "name": "K", "x": 170, "y": 195, "rotation": 270, "no_connect": False},
+            {"number": "2", "name": "A", "x": 170, "y": 235, "rotation": 90, "no_connect": False},
+        ], {"1": "GND", "2": "LED_A"})
+
+        # Decoupling caps C1, C3, C4 for 5V, VDD33, VDD18
+        for ref, cx, rail in (("C1", 440, "5V"), ("C3", 660, "VDD33"), ("C4", 770, "VDD18")):
+            fanout(cx, 280, 90, rail, 10)
+            fanout(cx, 240, 270, "GND", 10)
+            record_comp(ref, cx, 260, [
+                {"number": "1", "name": "1", "x": cx, "y": 280, "rotation": 90, "no_connect": False},
+                {"number": "2", "name": "2", "x": cx, "y": 240, "rotation": 270, "no_connect": False},
+            ], {"1": rail, "2": "GND"})
+
+        # J2..J5 USB-A1HSB6 + local parallel decoupling pairs C7/C8..C13/C14 (160-unit local power/ground rails > 10)
+        for i in range(4):
+            y = 830 - 200 * i
+            jref = f"J{i + 2}"
+            dm, dp = f"DM{i + 1}", f"DP{i + 1}"
+            fanout(1030, y + 15, 180, "5V", 10)
+            fanout(1030, y + 5, 180, dm, stub_usba)
+            fanout(1030, y - 5, 180, dp, stub_usba)
+            fanout(1030, y - 15, 180, "GND", 10)
+            add_wire([1090, y + 15, 1140, y + 15, 1140, y - 55], "GND")
+            add_wire([1090, y - 15, 1140, y - 15], "GND")
+            add_sym("netflag", "Ground", "GND", 1140, y - 55, 0)
+            record_comp(jref, 1060, y, [
+                {"number": "1", "name": "VCC", "x": 1030, "y": y + 15, "rotation": 180, "no_connect": False},
+                {"number": "2", "name": "D-", "x": 1030, "y": y + 5, "rotation": 180, "no_connect": False},
+                {"number": "3", "name": "D+", "x": 1030, "y": y - 5, "rotation": 180, "no_connect": False},
+                {"number": "4", "name": "GND", "x": 1030, "y": y - 15, "rotation": 180, "no_connect": False},
+                {"number": "5", "name": "EH", "x": 1090, "y": y - 15, "rotation": 0, "no_connect": False},
+                {"number": "6", "name": "EH", "x": 1090, "y": y + 15, "rotation": 0, "no_connect": False},
+            ], {"1": "5V", "2": dm, "3": dp, "4": "GND", "5": "GND", "6": "GND"})
+
+            ca, cb = f"C{7 + 2 * i}", f"C{8 + 2 * i}"
+            add_wire([1210, y + 20, 1210, y + 50, 1310, y + 50, 1310, y + 20], "5V")
+            add_sym("netflag", "Power", "5V", 1210, y + 50, 0)
+            add_wire([1210, y - 20, 1210, y - 55, 1310, y - 55, 1310, y - 20], "GND")
+            add_sym("netflag", "Ground", "GND", 1210, y - 55, 0)
+            for cref, cx in ((ca, 1210), (cb, 1310)):
+                record_comp(cref, cx, y, [
+                    {"number": "1", "name": "1", "x": cx, "y": y + 20, "rotation": 90, "no_connect": False},
+                    {"number": "2", "name": "2", "x": cx, "y": y - 20, "rotation": 270, "no_connect": False},
+                ], {"1": "5V", "2": "GND"})
+
+        enet_components = {}
+        for idx, comp in enumerate(components, 1):
+            ref = comp["ref"]
+            pin_info = {}
+            for p in comp["pins"]:
+                num = p["number"]
+                pin_info[num] = {"name": p["name"], "number": num, "net": pin_nets[(ref, num)]}
+            enet_components[f"gge{idx}"] = {
+                "props": {"Designator": ref, "Value": ref},
+                "pinInfoMap": pin_info,
+            }
+        reloaded_enet = {"version": "2.0.0", "components": enet_components}
+        return {
+            "subskill": self._stage4_subskill_evidence(),
+            "components": components,
+            "net_symbols": net_symbols,
+            "wires": wires,
+            "texts": [],
+            "netlist": reloaded_enet,
+            "erc": [],
+        }, expected_freeze
+
+    def test_schematic_hub_85_95_regression_and_standard_fanout(self):
+        # 1. Standard 10-unit fanout + preserved local direct wiring (>10 units) MUST PASS.
+        good_sch, expected_freeze = self._build_multiport_controller_fixture()
+        exp_path = self.data("expected_freeze.json", expected_freeze)
+        good_res = self.cli("check-schematic", True, schematic=self.data("good_sch.json", good_sch),
+                            expected_netlist=exp_path)
+        self.assertEqual(good_res["issues"], [])
+        self.assertEqual(good_res["verified_subskill"]["version"], "1.2.0")
+        self.assertGreaterEqual(good_res["summary"]["local_entity_clusters"], 10)
+        self.assertGreater(good_res["summary"]["standard_fanout_pins"], 30)
+
+        # 2. Failure regression A: exact multiport controller connect.js bug (90/95 units on U1, 85 units on USB-A, bare labels).
+        bare_bad, _ = self._build_multiport_controller_fixture(stub_u1_left=90, stub_u1_right=95, stub_usba=85, bare_labels=True)
+        bare_res = self.cli("check-schematic", False, schematic=self.data("bare_bad.json", bare_bad))
+        issue_codes = {row[0] for row in bare_res["issues"]}
+        self.assertIn("fanout_length_deviation", issue_codes)
+        self.assertIn("fanout_missing_symbol", issue_codes)
+        self.assertIn("dangling_wire_endpoint", issue_codes)
+        deviations = {row[1]: row[2]["observed_units"] for row in bare_res["issues"] if row[0] == "fanout_length_deviation"}
+        self.assertEqual(deviations["U1.1"], 90)
+        self.assertEqual(deviations["U1.9"], 95)
+        self.assertEqual(deviations["J2.2"], 85)
+
+        # 3. Failure regression B: 85/90/95-unit unexplained deviation even when NetFlag/NetPort symbols are attached.
+        long_bad, _ = self._build_multiport_controller_fixture(stub_u1_left=90, stub_u1_right=95, stub_usba=85, bare_labels=False)
+        long_res = self.cli("check-schematic", False, schematic=self.data("long_bad.json", long_bad))
+        long_devs = {row[1]: row[2]["observed_units"] for row in long_res["issues"] if row[0] == "fanout_length_deviation"}
+        self.assertEqual((long_devs["U1.1"], long_devs["U1.16"], long_devs["J2.3"]), (90, 95, 85))
+
+        # Explained waiver for a single pin passes with explicit disclosure warning.
+        waived_sch, _ = self._build_multiport_controller_fixture()
+        for w in waived_sch["wires"]:
+            if w["line"] == [[1030, 835, 1020, 835]]:
+                w["line"] = [[1030, 835, 1010, 835]]
+        for s in waived_sch["net_symbols"]:
+            if (s["x"], s["y"], s["net"]) == (1020, 835, "DM1"):
+                s["x"] = 1010
+        waived_sch["fanout_waivers"] = {"J2.2": {"length_units": 20, "reason": "避让相邻标注框"}}
+        waived_res = self.cli("check-schematic", True, schematic=self.data("waived_sch.json", waived_sch))
+        self.assertEqual(waived_res["warnings"][0][0], "fanout_length_waived")
+
+        # 4. Direction, symbol type, text collision, skipped subskill, and netlist mismatch checks.
+        no_sub = dict(good_sch)
+        no_sub.pop("subskill")
+        no_sub_res = self.cli("check-schematic", False, schematic=self.data("no_sub.json", no_sub))
+        self.assertEqual(no_sub_res["issues"][0][0], "subskill_gate_failed")
+
+        wrong_dir = json.loads(json.dumps(good_sch))
+        for w in wrong_dir["wires"]:
+            if w["line"] == [[550, 805, 540, 805]]:
+                w["line"] = [[550, 805, 560, 805]]
+        for s in wrong_dir["net_symbols"]:
+            if (s["x"], s["y"], s["net"]) == (540, 805, "DM4"):
+                s["x"] = 560
+        dir_res = self.cli("check-schematic", False, schematic=self.data("wrong_dir.json", wrong_dir))
+        self.assertIn("fanout_wrong_direction", {r[0] for r in dir_res["issues"]})
+
+        wrong_sym = json.loads(json.dumps(good_sch))
+        for s in wrong_sym["net_symbols"]:
+            if (s["x"], s["y"], s["net"]) == (680, 755, "5V"):
+                s["kind"], s["sub_type"], s["rotation"] = "netport", "BI", 0
+        sym_res = self.cli("check-schematic", False, schematic=self.data("wrong_sym.json", wrong_sym))
+        self.assertIn("wrong_net_symbol_type", {r[0] for r in sym_res["issues"]})
+
+        colliding_text = json.loads(json.dumps(good_sch))
+        colliding_text["texts"] = [
+            {"id": "t1", "kind": "free_text", "text": "USB_HUB", "x": 500, "y": 900, "font_size": 12},
+            {"id": "t2", "kind": "free_text", "text": "OVERLAP", "x": 502, "y": 900, "font_size": 12},
+            {"id": "t3", "kind": "free_text", "text": "ON_CHIP", "x": 610, "y": 770, "font_size": 12},
+        ]
+        txt_res = self.cli("check-schematic", False, schematic=self.data("txt_bad.json", colliding_text))
+        txt_codes = {r[0] for r in txt_res["issues"]}
+        self.assertIn("text_overlap", txt_codes)
+        self.assertIn("text_overlaps_component", txt_codes)
+
+        bad_netlist = json.loads(json.dumps(good_sch))
+        bad_netlist["netlist"]["components"]["gge1"]["pinInfoMap"]["1"]["net"] = "DP4"
+        nl_res = self.cli("check-schematic", False, schematic=self.data("nl_bad.json", bad_netlist))
+        self.assertIn("netlist_pin_mismatch", {r[0] for r in nl_res["issues"]})
+
+    def test_export_schematic_evidence_js(self):
+        script = ROOT / "ours/scripts/export_schematic_evidence.js"
+        mock = """const fs = require('node:fs');
+        const AsyncFunction = (async () => {}).constructor;
+        const obj = data => new Proxy({}, { get: (_, k) => k in data ? data[k] : () => data[k.replace('getState_', '')] });
+        // Raw symbol inward rotations (0 on left x=550, 180 on right x=670) normalized outward by exporter:
+        const p1 = obj({ PinNumber: '1', PinName: 'SIG', X: 550, Y: 800, Rotation: 0, NoConnected: false });
+        const p2 = obj({ PinNumber: '2', PinName: 'GND', X: 670, Y: 800, Rotation: 180, NoConnected: false });
+        const p5 = obj({ PinNumber: '5', PinName: '5V', X: 670, Y: 820, Rotation: 180, NoConnected: false });
+        const p3 = obj({ PinNumber: '3', PinName: 'SIG', X: 400, Y: 800, Rotation: 180, NoConnected: false });
+        const p4 = obj({ PinNumber: '4', PinName: '5V', X: 460, Y: 800, Rotation: 0, NoConnected: false });
+        const p6 = obj({ PinNumber: '6', PinName: 'GND', X: 460, Y: 780, Rotation: 0, NoConnected: false });
+        const u1 = obj({ PrimitiveId: 'c1', ComponentType: 'part', Designator: 'U1', X: 610, Y: 810, Rotation: 0 });
+        const u2 = obj({ PrimitiveId: 'c2', ComponentType: 'part', Designator: 'U2', X: 430, Y: 790, Rotation: 0 });
+        const port1 = obj({ PrimitiveId: 'sp1', ComponentType: 'netport', Designator: null, Net: 'SIG', Symbol: { name: 'Port-BI' }, X: 540, Y: 800, Rotation: 180 });
+        const port2 = obj({ PrimitiveId: 'sp2', ComponentType: 'netport', Designator: null, Net: 'SIG', Symbol: { name: 'Port-BI' }, X: 390, Y: 800, Rotation: 180 });
+        const gnd = obj({ PrimitiveId: 'sg1', ComponentType: 'netflag', Designator: null, Net: 'GND', Symbol: { name: 'Ground-GND' }, X: 680, Y: 800, Rotation: 90 });
+        const gnd2 = obj({ PrimitiveId: 'sg2', ComponentType: 'netflag', Designator: null, Net: 'GND', Symbol: { name: 'Ground-GND' }, X: 470, Y: 780, Rotation: 90 });
+        const pwr = obj({ PrimitiveId: 'sv1', ComponentType: 'netflag', Designator: null, Net: '5V', Symbol: { name: 'Power-VCC' }, X: 470, Y: 800, Rotation: 270 });
+        const pwr2 = obj({ PrimitiveId: 'sv2', ComponentType: 'netflag', Designator: null, Net: '5V', Symbol: { name: 'Power-VCC' }, X: 680, Y: 820, Rotation: 270 });
+        const w1 = obj({ PrimitiveId: 'w1', Net: 'SIG', Line: [550, 800, 540, 800] });
+        const w2 = obj({ PrimitiveId: 'w2', Net: 'GND', Line: [670, 800, 680, 800] });
+        const w5 = obj({ PrimitiveId: 'w5', Net: '5V', Line: [670, 820, 680, 820] });
+        const w3 = obj({ PrimitiveId: 'w3', Net: 'SIG', Line: [400, 800, 390, 800] });
+        const w4 = obj({ PrimitiveId: 'w4', Net: '5V', Line: [460, 800, 470, 800] });
+        const w6 = obj({ PrimitiveId: 'w6', Net: 'GND', Line: [460, 780, 470, 780] });
+        const netlist = {
+          version: '2.0.0',
+          components: {
+            g1: { props: { Designator: 'U1' }, pinInfoMap: { '1': { number: '1', net: 'SIG' }, '2': { number: '2', net: 'GND' }, '5': { number: '5', net: '5V' } } },
+            g2: { props: { Designator: 'U2' }, pinInfoMap: { '3': { number: '3', net: 'SIG' }, '4': { number: '4', net: '5V' }, '6': { number: '6', net: 'GND' } } }
+          }
+        };
+        const eda = {
+          dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: 'page1', documentType: 1 }) },
+          dmt_Project: { getCurrentProjectInfo: async () => ({ uuid: 'proj1', friendlyName: 'Demo' }) },
+          sch_PrimitiveComponent: {
+            getAll: async () => [u1, u2, port1, port2, gnd, gnd2, pwr, pwr2],
+            getAllPinsByPrimitiveId: async id => id === 'c1' ? [p1, p2, p5] : [p3, p4, p6]
+          },
+          sch_PrimitiveWire: { getAll: async () => [w1, w2, w5, w3, w4, w6] },
+          sch_PrimitiveText: { getAll: async () => [] },
+          sch_PrimitiveAttribute: { getAll: async () => [] },
+          sch_PrimitiveRectangle: { getAll: async () => [] },
+          sch_Netlist: { getNetlist: async () => JSON.stringify(netlist) },
+          sch_Drc: { check: async () => [] }
+        };
+        new AsyncFunction('eda', fs.readFileSync(process.argv[1], 'utf8'))(eda).then(v => console.log(JSON.stringify(v)));
+        """
+        exported = json.loads(subprocess.check_output(["node", "-e", mock, str(script)], text=True))
+        self.assertEqual([p["rotation"] for p in exported["components"][0]["pins"]], [180, 0, 0])
+        exported["subskill"] = self._stage4_subskill_evidence()
+        res = self.cli("check-schematic", True, schematic=self.data("exported_sch.json", exported))
+        self.assertTrue(res["ok"])
 
 
 class Repository(unittest.TestCase):
@@ -1202,7 +1658,7 @@ class Repository(unittest.TestCase):
     def test_no_sample_board_leakage(self):
         # Assemble identifiers at runtime to scan this source and its bytecode too.
         fragments = [(b"sm",b"64"), (b"sm",b"_car"), (b"smart",b"media"),
-                     (b"k9s",b"1208"), (b"k9f",b"1208"), (b"usb",b"2240"), (b"usb",b"2440")]
+                     (b"k9s",b"1208"), (b"k9f",b"1208"), (b"usb",b"2240"), (b"usb",b"2440"), (b"sl2",b"1a"), (b"sl2",b".1a")]
         pattern = re.compile(b"|".join(a+b for a,b in fragments),re.I)
         for base,dirs,files in os.walk(ROOT):
             if Path(base)==ROOT:
@@ -1238,3 +1694,26 @@ class Repository(unittest.TestCase):
             with self.subTest(repository=name):
                 dirty=self.git(name,"status","--porcelain")
                 self.assertFalse(dirty,f"official/{name}:\n{dirty}")
+
+    def test_all_official_subskills_referenced(self):
+        locks = verify.parse_lock((ROOT / "ours/official.lock").read_bytes())
+        self.assertEqual(set(locks), set(verify.OFFICIAL_SUBSKILL_ENTRIES))
+        docs_text = "\n".join(
+            p.read_text(encoding="utf8")
+            for p in [
+                ROOT / "SKILL.md",
+                ROOT / "ours/ecosystem-tools.md",
+                ROOT / "ours/schematic-and-lib.md",
+                ROOT / "ours/layout-steps.md",
+                ROOT / "ours/review.md",
+                ROOT / "reuse/module-reuse.md",
+            ]
+        )
+        ecosystem_text = (ROOT / "ours/ecosystem-tools.md").read_text(encoding="utf8")
+        for repo, entry_rel in verify.OFFICIAL_SUBSKILL_ENTRIES.items():
+            with self.subTest(subskill=repo):
+                expected_ref = f".pcb-plus-official/{repo}/{entry_rel}"
+                self.assertIn(repo, ecosystem_text)
+                self.assertIn(expected_ref, docs_text)
+                target = OFFICIAL / repo / entry_rel
+                self.assertTrue(target.is_file(), str(target))

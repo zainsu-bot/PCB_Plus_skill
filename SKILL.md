@@ -27,9 +27,10 @@ description: 嘉立创 EDA 专业版 / 立创 EDA Pro 正向生产。用于建�
 
 ## 写入与验收
 
-- 每次写入前核对活动工程、文档、版本锁，按[批准与证据](ours/review.md)运行 check-approval。执行 Agent 只读外部委托文件。
+- 每次写入前核对活动工程、文档、[版本锁](ours/official.lock)，按[生态工具与官方子技能](ours/ecosystem-tools.md)加载 `.pcb-plus-official/` 中对应锁定子技能，并按[批准与证据](ours/review.md)运行 check-approval。执行 Agent 只读外部委托文件。
+- 第 4 步原理图写前必须加载并执行 `.pcb-plus-official/easyeda-enhanced-schematic-skill/SKILL.md`，记录版本、路径、SHA256 与执行证据，缺失或跳过直接阻断写入；保存重载后运行[原理图取证脚本](ours/scripts/export_schematic_evidence.js)与 check-schematic。第 5 步必须加载 `.pcb-plus-official/easyeda-schematic-review-skill/SKILL.md`。
 - GUI 与无头 CLI 只保留一个写入会话。备份、脚本与证据放在工程外，保存后真实重载核对。
 - 遇到掉线、器件消失、检查失败或布线硬熔断，保留现场并按[阶段细则](ours/layout-steps.md)提交决策。
-- [离线核验器](ours/scripts/verify_pcb_plus.py)提供批准、手册切片、网表、摆位、铜与制造核验，各命令参数见 `--help`。
-- 选择宿主与工具见[生态工具](ours/ecosystem-tools.md)，异常读回见[SDK 已知硬坑](ours/sdk-pitfalls.md)。
+- [离线核验器](ours/scripts/verify_pcb_plus.py)提供批准、手册切片、原理图扇出、网表、摆位、铜与制造核验，各命令参数见 `--help`。
+- 选择宿主、10 项官方子技能入口与工具边界见[生态工具](ours/ecosystem-tools.md)，异常读回见[SDK 已知硬坑](ours/sdk-pitfalls.md)。
 - 收尾报告证据路径、检查结果与未决项，对话与回执禁贴截图。DFM 终审须真人确认。

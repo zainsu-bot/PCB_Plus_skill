@@ -27,7 +27,11 @@
 规划单包含 fanout_and_vias、corridors_and_return.gnd_return_corridor、routing_split（locked_nets、auto_routing_whitelist、ignore_nets）及 baseline（enet_sha256、placement_sha256，可附 project_sha256）。
 其中 constraints 必填 expected_stackup、allowed_sides、allowed_copper_layers、min_width_mil、min_via_diameter_mm、min_via_hole_mm。
 
-每次写前核 stage（字符串）、project（规范化绝对路径）、input（本步真实输入文件的 SHA256 摘要项）、quote、at（ISO 时间）、official（实际使用的仓库及[锁定 commit](official.lock)）。check-approval 默认读取技能台账；可用 --approvals 指定被核工程目录外的项目台账，同样核对 7step-v2 与技能锁文件，实算 --project 活工程哈希，逐项核对台账全部摘要。--input-file 必填且须对应所声明的摘要；仅 project-sha256 或指定该标签时必须传工程本体。
+每次写前核 stage（字符串）、project（规范化绝对路径）、input（本步真实输入文件的 SHA256 摘要项）、quote、at（ISO 时间）、official（实际使用的仓库及[锁定 commit](official.lock)，全量入口见[生态工具](ecosystem-tools.md)）。
+  其中**第 4 步** `official` 必含 `easyeda-enhanced-schematic-skill`，且必须加载磁盘锁定文件 `.pcb-plus-official/easyeda-enhanced-schematic-skill/SKILL.md`。
+  在台账 `subskills["easyeda-enhanced-schematic-skill"]` 或外部 `--subskill-evidence` 记录其 `version`、`path`、`sha256`、`commit` 及 `execution`（`fanout_offset_units: 10`、`channel`、`power_symbol: "NetFlag:Power"`、`ground_symbol: "NetFlag:Ground"`、`signal_symbol: "NetPort"`，可选 `script_path`/`script_sha256`）。
+  缺失或跳过时 `check-approval --stage 4` 直接报错阻断；**第 5 步** `official` 必含 `easyeda-schematic-review-skill` 并核实磁盘锁定文件存在。
+  check-approval 默认读取技能台账；可用 --approvals 指定被核工程目录外的项目台账，同样核对 7step-v2 与技能锁文件，实算 --project 活工程哈希，逐项核对台账全部摘要。--input-file 必填且须对应所声明的摘要；仅 project-sha256 或指定该标签时必须传工程本体。
   --input-tag 限定输入角色，--enet-file 可另传网表。人工另核真实活动文档、输入版本、实际调用仓库集合。工具通过仅表示记录匹配。
 常规开工仅匹配 kind 缺省或 start。返修须显式 kind=repair、targets 为非空具体对象字符串数组、quote 为本次局部授权原话，且同工程同步骤已有更早的合法 start。局部返修限第 3、4、6、7、8 步当前允许范围。记录负责人原话和具体对象；将本次独立收到的原话传 --repair-quote，不得从旧记录取值补作授权。第 8 步返修权不含挪件。跨步或输入变更须重新匹配授权。
 
@@ -46,9 +50,9 @@
 
 ## 写通道
 
-- GUI Bridge、网关 /execute 写前核活动工程与文档。使用无头 CLI 前关闭同工程 GUI。打开旧工程可能触发升级，提前备份。
-- doctor、search、pins、netlist、sch-drc、screenshot 按只读范围使用。截图输出工程外，封装尺寸由几何读回。
-- eprj3 常规使用 build.js --geometry / --plan、erc.js、drc.js、netcheck.js。其他脚本须点名。
+- GUI Bridge（`easyeda-api-skill` + `eext-run-api-gateway` `/execute`）写前核活动工程与文档。使用无头 CLI（`easyeda-cli-skill` + `easyeda-client-cli`）前先运行 `detect-easyeda-cli` / `doctor` 并关闭同工程 GUI。打开旧工程可能触发升级，提前备份。
+- doctor、search、pins、netlist、sch-drc、screenshot 按只读范围使用。截图输出工程外，封装尺寸由几何读回；调用未熟 API 前用 `extension-dev-skill` 的 `scripts/eda-api.js` 查类型定义，只读核查记录行对照 `easyeda-format-skill`，仿真建模须点名启用 `spice-model-skill`。
+- `easyeda-eprj3-skill` 常规使用 `build.js --geometry / --plan`、`erc.js`、`lint-layout.js`、`drc.js`、`netcheck.js`。其他脚本须点名。
 - importChanges、删改人工铜、非常规写盘前展示完整脚本、方法与影响对象，记录所有命中的确认项。
 - 无头 route / pour 和 run --save 须点名并匹配当前可写阶段。路由参数、保护对象、停机出口见[第 8 步](layout-steps.md)。
 - 故障时保留现场。获真人同意覆盖前先另存当前工程并记录 SHA256。底层读写限制见[SDK 硬坑](sdk-pitfalls.md)。
@@ -61,6 +65,7 @@ check-netlist 仅收含 components 或 parts 的 JSON 网表；跨网双端电�
 | 证据 | 能支持的结论 |
 |---|---|
 | 工程实例重载读回 Device 与 symbol/footprint UUID、脚号及几何 | 当前放置使用派生工程库件；确认后才能晋升个人库 |
+| 重载后 export_schematic_evidence.js + check-schematic 通过 | 已执行锁定版 easyeda-enhanced-schematic-skill，10 单位扇出、符号类型、局部直连、防撞及网表一致 |
 | 本地原厂手册版本、页码、逐脚核对与三方对照单 | 器件及关键无源外围有独立依据 |
 | 三个不共线具名特征及手性、四向线束比较 | 刚体结构/镜像封装方向正确，成组接口顺接 |
 | 第 7 步基线与第 8 步实际位姿比对 | 位置、角度、板面及封装在容差内一致 |

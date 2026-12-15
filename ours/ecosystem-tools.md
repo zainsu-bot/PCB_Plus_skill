@@ -1,16 +1,33 @@
 # 工具、出处与边界
 
-按[版本锁](official.lock)使用技能目录旁的 `.pcb-plus-official/` 缓存（可通过 `PCB_PLUS_OFFICIAL_DIR` 指定）。查文档优先 api-skill；cli-skill 与 client-cli 只适配同一条写通道，eprj3-skill 用于已批准的本地工程操作；format-skill 仅读格式。extension-dev-skill、spice-model-skill、DeepPCB 须另外点名。
+按[版本锁](official.lock)使用技能目录旁的 `.pcb-plus-official/` 缓存（可通过 `PCB_PLUS_OFFICIAL_DIR` 指定，用 `sync_official.py --check` 校验）。因为官方子技能已迁出宿主顶层技能发现目录，各阶段执行前必须显式读取下表对应的官方子技能入口文件，并在台账 `official` 登记实际调用仓库与锁定 commit。
 
-| 步骤 | 原生能力与官方 skill | 编辑器辅助及边界 |
+## 锁定官方子技能清单（10/10 全量引用）
+
+| 官方仓库（`official.lock`） | 必读入口（相对于 `.pcb-plus-official/`） | 适用阶段与强制/按需边界 |
 |---|---|---|
-| 3 | LIB_Device / LIB_Symbol / LIB_Footprint、工程库 UUID、search/pins | [AI器件3D模型生成器](https://ext.lceda.cn/item/oshwhub/eext-device-model-generator)只辅助外形检查 |
-| 4 | enhanced-schematic、单一 API Bridge、原生 ERC | [原理图蓝图](https://ext.lceda.cn/item/emberdd/schematic-blueprint)复用子图；仅有参考光绘时在隔离副本用 [G2PCB](https://ext.lceda.cn/item/darksteel/eext-gerber-import) 与 [PCB转原理图](https://ext.lceda.cn/item/darksteel/eext-pcbtosch-tool)或 eext-generate-schematic-from-netlist 生成待核草图 |
-| 5 | schematic-review、只读导出网表 | eext-signal-absence-detection、eext-power-net-highlighter 提供孤网和桥接电源域检查思路 |
-| 6 | importChanges、uniqueId 对账、netcheck.js、原生 DXF 或边框层（BoardOutline / Cutout） | [DWG 导入器](https://github.com/easyeda/eext-dwg-importer)处理结构 DWG；正向板框不用 G2PCB |
-| 7 | 器件位姿、包围盒及具名焊盘读回 | [PCB器件分组器](https://ext.lceda.cn/item/oshwhub/eext-pcb-component-grouping)按原理图框分区；[源码回退](https://github.com/easyeda/eext-pcb-component-grouping)；[PCB自动化工具](https://ext.lceda.cn/item/oshwhub/pcb-automatic-tool)辅助单模块布局与导入导出；eext-batch-place-components 限无网表机械阵列 |
-| 8 | PCB_Drc、原生自动布线、泪滴、缝合地孔 | 规则生成器、差分对助手、等长与回流路径检查；复杂板可在副本评估 KiRouting / FreeRouting |
-| 9 | 原生 Gerber/BOM/CPL 导出、设计 → 检查 DFM | [PCB Delivery Export](https://ext.lceda.cn/item/kingmacth/pcb-delivery-export)、Interactive Html Bom、[嘉立创下单检查](https://ext.lceda.cn/item/oshwhub/jlc-order-dfm-checker)；最终核对本机 DFM |
+| `easyeda-api-skill` | `.pcb-plus-official/easyeda-api-skill/SKILL.md` | 第 3–9 步必查：120+ SDK 类/枚举/接口签名、Bridge 服务与源格式参考 |
+| `easyeda-cli-skill` | `.pcb-plus-official/easyeda-cli-skill/SKILL.md` | 第 3–9 步 CLI 通道必读：`detect-easyeda-cli`、`doctor`、`doc api/format` 与命令行驱动规范 |
+| `easyeda-client-cli` | `.pcb-plus-official/easyeda-client-cli/cli-for-ai.md` | 第 3–9 步内置 CLI（V4.1.70+）运行时命令发现、会话管理与 V3 单位体系（配合 `README.md`） |
+| `eext-run-api-gateway` | `.pcb-plus-official/eext-run-api-gateway/README.md` | 第 3–9 步 GUI Bridge 通道配套：编辑器 `49620-49629` 端口握手、自动重连与 `/execute` 网关扩展 |
+| `easyeda-enhanced-schematic-skill` | `.pcb-plus-official/easyeda-enhanced-schematic-skill/SKILL.md` | **第 4 步强制加载并执行**：模块框、间距、第 143 行起方向与 10 单位标准扇出（旗标/端口）；缺失或跳过阻断写入 |
+| `easyeda-schematic-review-skill` | `.pcb-plus-official/easyeda-schematic-review-skill/SKILL.md` | **第 5 步强制加载并执行**：`scripts/review.mjs` 只读 `.enet`/live/cli 确定性规则审查与报告 |
+| `easyeda-eprj3-skill` | `.pcb-plus-official/easyeda-eprj3-skill/SKILL.md` | 第 3–8 步本地 `.eprj3` 几何与检查：`build.js --geometry/--plan`、`erc.js`、`lint-layout.js`、`drc.js`、`netcheck.js` |
+| `easyeda-format-skill` | `.pcb-plus-official/easyeda-format-skill/SKILL.md` | 第 3–8 步只读解析 `.esch2/.epcb2/.esym2/.efoo2` CRDT 行格式，以及派生符号/封装源码 `validate.js` 格式核验 |
+| `extension-dev-skill` | `.pcb-plus-official/extension-dev-skill/SKILL.md` | 第 3–9 步 SDK 类型闭包查询（`scripts/eda-api.js`、`recipes/` 场景参考）；新建/打包 `.eext` 插件须负责人另行点名 |
+| `spice-model-skill` | `.pcb-plus-official/spice-model-skill/SKILL.md` | 第 4–5 步按需点名仿真：基于原厂手册提取参数、构建并校验原生 `ngspice` 器件与电路模型 |
+
+DeepPCB 等外部自动路由服务不在官方锁内，须负责人另外点名。
+
+| 步骤 | 原生能力与官方子技能组合 | 编辑器辅助及边界 |
+|---|---|---|
+| 3 | `easyeda-api-skill`、`easyeda-cli-skill`、`easyeda-client-cli`、`eext-run-api-gateway`、`easyeda-format-skill`、LIB_*、search/pins | [AI器件3D模型生成器](https://ext.lceda.cn/item/oshwhub/eext-device-model-generator)只辅助外形检查；`extension-dev-skill` 查类型闭包 |
+| 4 | **强制** `easyeda-enhanced-schematic-skill`、单一写通道（Bridge 或 CLI；`.eprj3` 配 `easyeda-eprj3-skill`）、原生 ERC | [原理图蓝图](https://ext.lceda.cn/item/emberdd/schematic-blueprint)；光绘草图限隔离副本用 [G2PCB](https://ext.lceda.cn/item/darksteel/eext-gerber-import) 与 [PCB转原理图](https://ext.lceda.cn/item/darksteel/eext-pcbtosch-tool)；仿真用 `spice-model-skill` |
+| 5 | **强制** `easyeda-schematic-review-skill`、只读导出 `.enet` 网表（按需配 `easyeda-eprj3-skill` `erc.js`/`lint-layout.js` 与 `spice-model-skill`） | eext-signal-absence-detection、eext-power-net-highlighter 提供孤网和桥接电源域检查思路 |
+| 6 | `easyeda-api-skill`、`easyeda-cli-skill`、`easyeda-client-cli`、`easyeda-eprj3-skill`（`netcheck.js`）、importChanges、uniqueId 对账、原生 DXF 或边框层 | [DWG 导入器](https://github.com/easyeda/eext-dwg-importer)处理结构 DWG；正向板框不用 G2PCB |
+| 7 | `easyeda-api-skill`、`easyeda-cli-skill`、`easyeda-eprj3-skill`（`build.js --geometry`）、位姿与具名焊盘读回 | [PCB器件分组器](https://ext.lceda.cn/item/oshwhub/eext-pcb-component-grouping)（[源码](https://github.com/easyeda/eext-pcb-component-grouping)）；[PCB自动化工具](https://ext.lceda.cn/item/oshwhub/pcb-automatic-tool)；eext-batch-place-components 限机械阵列 |
+| 8 | `easyeda-api-skill`、`easyeda-cli-skill`、`easyeda-eprj3-skill`（`drc.js`）、`extension-dev-skill`（`recipes/pcb_*`）、PCB_Drc、原生自动布线、泪滴、缝合地孔 | 规则生成器、差分对助手、等长与回流路径检查；复杂板可在副本评估 KiRouting / FreeRouting |
+| 9 | `easyeda-api-skill`、`easyeda-cli-skill`、`easyeda-client-cli`、原生 Gerber/BOM/CPL 导出、设计 → 检查 DFM | [PCB Delivery Export](https://ext.lceda.cn/item/kingmacth/pcb-delivery-export)、Interactive Html Bom、[嘉立创下单检查](https://ext.lceda.cn/item/oshwhub/jlc-order-dfm-checker)；最终核对本机 DFM |
 
 布线工具：[一键等长](https://ext.lceda.cn/item/oshwhub/eext-quick-equal-length)、[回流路径检查](https://ext.lceda.cn/item/jahseh_kyle/return-path-inspector)、[KiRouting](https://ext.lceda.cn/item/oshwhub/kirouting-integration)。
 
@@ -39,8 +56,10 @@
 
 路径传给 `python ours/scripts/verify_pcb_plus.py` 的相应子命令。可运行的最小输入见[测试夹具](tests/test_verify_pcb_plus.py)。每次输出使用工程外新文件名，工具拒绝覆盖现有产物。
 
-- **check-approval** 核验阶段、批准来源与全部输入摘要。字段、文件角色和调用方式见[审批规范](review.md)。
+- **check-approval** 核验阶段、批准来源与全部输入摘要。第 4 步强制校验 `official` 含 `easyeda-enhanced-schematic-skill`、磁盘锁定 `SKILL.md` 及 `subskills`（或 `--subskill-evidence`）中的版本、路径、SHA256 与执行参数；第 5 步强制校验 `easyeda-schematic-review-skill`。字段与调用方式见[审批规范](review.md)。
 - **slice-pdf** 传 PDF、厂商、完整料号、封装与工程外 --out-dir，可选 --pages 2,6,32-34。空文本或扫描 PDF 由人指定页码并核原图。pin_truth、layout_rules 里的 candidates 须对照原文核实。
+- [只读原理图取证脚本](scripts/export_schematic_evidence.js) 在第 4 步保存并重载后经 Bridge 或 `lceda-pro invoke --code-file` 执行，读回器件引脚外向朝向、导线折线、电源/地旗标（`netflag`）、信号端口（`netport`）、文本包围盒、网表与原生 ERC。
+- **check-schematic** 核验第 4 步锁定子技能执行证据、标准单脚扇出方向与 10 单位（100 mil）长度、符号类型（电源 `NetFlag:Power`、地 `NetFlag:Ground`、信号 `NetPort`）、多脚局部正交实体直连无悬空尾线、文字与器件体碰撞及重载网表逐脚一致性。确需放宽单脚扇出长度时，在 `fanout_waivers` 按 `位号.脚号` 注明 `length_units` 与非空 `reason`，未说明偏差一律阻断。
 - **check-netlist** 支持专业版 components/props/pinInfoMap，或 parts 位号字典加 nets 网名到端点数组（如 U1.1）。仅收含 components 或 parts 的 JSON 网表；跨网双端电阻逐字段解析：已知零欧（含 0R0）按桥接审批；至少有一项已知非零（如 4R7、10K）且无零欧项才按普通电阻放行；阻值未知（如仅封装名 RES_0603）直接阻断。0Ω、电感及磁珠跨网边须逐条列入 --allow-bridged-pair（如 AGND:GND,VBUS:VIN，无序匹配）。
   测试点可用 --allow-single-pin-prefix TP_,TEST_ 显式放行单脚网前缀。parts 中 Value/value（含 props 内字段）用于辨认 0Ω；bridged_domains 列出经两端元件相通的网络组。
 - [只读取证脚本](scripts/export_board_evidence.js) 可用 Bridge 或 lceda-pro invoke --code-file 执行。保留绝对坐标与独立原点偏移。核实封装资料后补标数字编号的 EPAD，按冻结规格加入关键路径 requests 和 clearance_mm。真实投板开启 require_outline_and_drill。

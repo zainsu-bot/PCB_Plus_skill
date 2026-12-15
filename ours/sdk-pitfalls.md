@@ -9,3 +9,4 @@
 7. 规则写回使用 overwriteCurrentRuleConfiguration(current.config)，校验 true 并重读。规则表为 mm，checkDetailed 的间距数值每单位 10 mil（0.254 mm）。
 8. 显式调用 getBomFile("bom","csv")、getPickAndPlaceFile("cpl","csv","mm")；省略类型可能得到 XLSX。核实文件头、坐标原点和单位。
 9. startAutoRouting 线宽可有约 0.02 mil 量化偏差，网络名可能转为大写。按容差与大小写不敏感方式核对。铺铜前查焊盘口偶发 90° 拐角，对未锁定拐点做 45° 斜切并复核。
+10. 符号源文档 `.esym` 中 `PIN.rotation` 记录由端点指向符号本体的内向画线角，而画布扇出须沿远离器件中心的外向方向（`rot=0→+10x`、`180→-10x`、`90→+10y`、`270→-10y`）。编写扇出或取证脚本时对照器件引脚形心校验外向角，避免把短线反插进符号内部。

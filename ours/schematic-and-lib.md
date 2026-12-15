@@ -17,7 +17,9 @@
 
 开工句：`可以开始：库冻结`。
 
-按五级搜库顺序查整件再拆搜符号与封装。第 3 步派生件通过已批准的客户端 API 写工程库（Bridge /execute 或无头 CLI invoke 调 LIB_*）。按[SDK 已知硬坑](sdk-pitfalls.md)关闭重开并核实库件落盘；对本地 .eprj3 使用 add-symbol.js / add-footprint.js 等非白名单脚本，须负责人单独点名，事前展示脚本全文与影响范围并获确认。第 3 步改库或读回核验出错时，保留当前库件，停止写入并询问用户。确认前只写工程库；不能直写就上报限制。严禁绕过官方 SDK 手改 `.epcb2/.esch2` 原始记录行。
+按五级搜库顺序查整件再拆搜符号与封装。写前先查 `.pcb-plus-official/easyeda-api-skill/SKILL.md` 与 `.pcb-plus-official/extension-dev-skill/SKILL.md`（`scripts/eda-api.js` / `recipes/`），通过已批准的单一通道写工程库（`eext-run-api-gateway` Bridge `/execute`，或 `easyeda-cli-skill` + `easyeda-client-cli` 无头 `invoke` 调 `LIB_*`）。
+解析或校验 `esym/efoo` 记录须对照 `.pcb-plus-official/easyeda-format-skill/SKILL.md` 的 `validate.js`。
+按[SDK 已知硬坑](sdk-pitfalls.md)关闭重开并核实库件落盘；对本地 `.eprj3` 配合 `.pcb-plus-official/easyeda-eprj3-skill/SKILL.md` 使用 `add-symbol.js` / `add-footprint.js` 等非白名单脚本，须负责人单独点名，事前展示脚本全文与影响范围并获确认。第 3 步改库或读回核验出错时，保留当前库件，停止写入并询问用户。确认前只写工程库；不能直写就上报限制。严禁绕过官方 SDK 手改 `.epcb2/.esch2` 原始记录行。
 
 第一次精读原厂 Datasheet，可用 slice-pdf 切 Pin Configuration、Package Outline。逐脚核死订货后缀、脚号↔脚名↔物理焊盘、Pin 1 极性、安装面与底视镜像。嘉立创 PCB 器件实例无左右镜像字段；顶层需镜像时，在本步或第 7 步布局锁定前派生镜像封装，禁止翻到底层充当镜像。第 7 步改封装须回库冻结并重审原理图。
 
@@ -32,8 +34,12 @@
 1. 整板近似时复制参考页到隔离副本或批准的目标工程，删多余外设，只改差异阻容和接口。
 2. 多模块组合优先拷开源板、本地 CBB 或「原理图蓝图」成熟子图。私有网先加通道前缀，如 BUCK1_FB、BUCK2_FB；只改参数与跨块连接。
 3. 只有 PCB/光绘时，在隔离副本配合 G2PCB、PCB转原理图或 eext-generate-schematic-from-netlist 得草图。光绘无可靠网络或层映射处记为待核，逐网还原后再改。此处仅接收已有参考，不开展竞品逆向项目。
-4. 全无参考的局部才用一套官方通信桥与 enhanced-schematic。画彩色矩形模块框供第 7 步分组，放冻结件；无头 CLI 放多脚大符号优先 sch_SourcePrimitiveComponent.add，内外层 --timeout 同步放大。首次放置须读回引脚和连线，异常按[SDK 已知硬坑](sdk-pitfalls.md)处理。电源/地放全局旗标，改旧图时清除被替代的同网蜘蛛网旧线并读回网络。
-5. 晶振与负载电容、DC-DC 电感/输入输出电容/反馈分压、RC 复位和上下拉均画块内正交实线。空脚按[SDK 已知硬坑](sdk-pitfalls.md)核实并披露；核对位号、标签文字碰撞和图框边界。保存重载后原生 ERC=0（或仅含已核实的无原生 NC 空脚提示并明确披露）、几何防撞通过，转入第 5 步审查。ERC 或防撞未过，保留当前图面并停下询问，禁止擅自回滚覆盖。签核前禁止同步 PCB。
+4. **强制加载并执行官方原理图子技能**：任何原理图写入前，必须加载并执行锁定版本 `.pcb-plus-official/easyeda-enhanced-schematic-skill/SKILL.md`（配合 `easyeda-api-skill` + `eext-run-api-gateway` Bridge，或 `easyeda-cli-skill` + `easyeda-client-cli` 无头 `invoke`；本地 `.eprj3` 配合 `easyeda-eprj3-skill` 与 `easyeda-format-skill`；点名仿真时加载 `.pcb-plus-official/spice-model-skill/SKILL.md`）。
+   - 写前 `check-approval --stage 4` 强制核对台账 `official["easyeda-enhanced-schematic-skill"]`、磁盘锁定 `SKILL.md` 及 `subskills`（或 `--subskill-evidence`）记录的版本、路径、`SKILL.md` SHA256 与执行参数（`fanout_offset_units: 10` 等），缺失或跳过一律阻止写入并报错。
+   - 画彩色矩形模块框供第 7 步分组，放冻结件；无头 CLI 放多脚大符号优先 `sch_SourcePrimitiveComponent.add`，内外层 `--timeout` 同步放大。首次放置须读回引脚和连线，异常按[SDK 已知硬坑](sdk-pitfalls.md)处理。改旧图时清除被替代的同网蜘蛛网旧线与旧旗标/端口并读回网络。
+5. **标准 10 单位扇出与局部实体连线分工**：严格按 `easyeda-enhanced-schematic-skill/SKILL.md` 第 143 行起的外向方向与 **10 单位（100 mil）** 偏移规则处理全部标准单脚扇出（`rot=0→(x+10,y)`、`rot=180→(x-10,y)`、`rot=270→(x,y-10)`、`rot=90→(x,y+10)`）：电源与地一律使用 `createNetFlag("Power"|"Ground", ...)`，跨块/远端信号一律使用 `createNetPort("BI"|"IN"|"OUT", ...)`，严禁硬编码 85～95 单位裸线贴网络名替代扇出。
+   - 同时保留晶振与负载电容、DC-DC 电感/输入输出电容/反馈分压、去耦电容组、RC 复位、上下拉、LED 限流及同侧多脚共地等**多脚块内正交实体直连**，不得将 10 单位误作局部实体直连的长度上限；但局部实体线所有自由端必须落到引脚或合法旗标/端口，禁止悬空尾线。确因局部防撞需调整单脚扇出长度时，须在 `fanout_waivers` 逐脚声明长度与理由。
+6. **保存重载与几何/网表双重自检**：空脚按[SDK 已知硬坑](sdk-pitfalls.md)核实并披露；核对位号、标签文字碰撞和图框边界。保存并真实重载后，运行[原理图取证脚本](scripts/export_schematic_evidence.js)与 `check-schematic` 核查子技能执行证据、扇出方向、10 单位长度、符号类型、文字碰撞及重载网表逐脚一致性，且原生 ERC=0（或仅含已核实的无原生 NC 空脚提示并明确披露），方可转入第 5 步审查。ERC 或 `check-schematic` 未过，保留当前图面并停下询问，禁止擅自回滚覆盖。签核前禁止同步 PCB。
 
 ## 第 5 步 · 原理图审查与签核
 
@@ -41,7 +47,8 @@
 
 开工句：`可以开始：原理图审查`。
 
-1. 官方 schematic-review：给定 .enet 用 --source file；无头 eda.js search/pins/netlist/sch-drc/screenshot 虽不主动改图元，打开本地工程前仍须关闭同工程 GUI；打开 .eprj3 可能升级文件格式，事前提醒备份。审查报告写工程外。--mode quick 只报退出码与各级数量，阅读正文先征得用户同意。运行 check-netlist 查单端、拼写近似孤立网、跨电感/磁珠/0Ω 的电源域及 FB/COMP/SW 私有网碰撞；按[SDK 已知硬坑](sdk-pitfalls.md)逐项复核并披露 P0 / P2。
+1. **强制加载官方审查子技能** `.pcb-plus-official/easyeda-schematic-review-skill/SKILL.md`（台账 `official` 必含 `easyeda-schematic-review-skill`；点名仿真核验时一并加载 `.pcb-plus-official/spice-model-skill/SKILL.md`）：
+   给定 `.enet` 用 `--source file`；无头 `eda.js`（`.pcb-plus-official/easyeda-eprj3-skill/SKILL.md`）`search/pins/netlist/sch-drc/screenshot` 虽不主动改图元，打开本地工程前仍须关闭同工程 GUI；打开 `.eprj3` 可能升级文件格式，事前提醒备份。审查报告写工程外。`--mode quick` 只报退出码与各级数量，阅读正文先征得用户同意。运行 `check-netlist` 查单端、拼写近似孤立网、跨电感/磁珠/0Ω 的电源域及 FB/COMP/SW 私有网碰撞；按[SDK 已知硬坑](sdk-pitfalls.md)逐项复核并披露 P0 / P2。
   凡有参考原理图或参考网表输入，必须逐轨输出《参考图 vs 当前图 器件数量与阻容值差异对账表》（核清每条电源轨去耦容值/颗数与复位/配置上下拉阻值；有参考 JSON 网表时加跑 `check-netlist --reference-netlist`，刻意删改对传 `--allow-reference-diff`），严禁静默漏掉参考去耦电容或擅改阻容参数。第 4 步已批准工程可先做纯只读审查。
 2. 第二次精读下载到本地的原厂 PDF。每颗 IC 和关键无源件逐项注明具体版本、页码、位号/脚号，核供电去耦、分压公式、使能耐压、启动电平、EPAD 接地、NC/DNC，以及晶振负载电容、功率电感饱和电流、天线匹配。依据独立于模型生成结果。与开源板冲突则交《三方对照审阅单》，并列手册典型接法、参考板接法、本次采用方案及理由。
 3. P0/P1 回第 4 步批准范围修清、重检；交精简对账摘要与报告路径，请负责人打开嘉立创工程核实。**请确认原理图**。签核锁网表哈希；只改板框/层叠沿用该签核，改变器件料号、封装或连接关系须退回重审。

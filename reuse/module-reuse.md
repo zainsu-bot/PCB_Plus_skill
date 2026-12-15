@@ -7,9 +7,11 @@
 ## 入口 A · 找单颗元器件
 
 1. 先查当前工程库，同料号、已核验适配的器件直接用。其次只读查个人库、收藏库、团队库；再用 `eda.js search --q` 按关键词查，或用 `eda.js search --lcsc`、`lib_Device.getByLcscIds` 按商城编号查系统库。用 `eda.js pins` 读符号引脚表；焊盘尺寸、1 脚位置、安装面视图另对照封装几何和 Datasheet。仍缺件时查开源参考工程自带库；完全吻合直接引用。
-2. 第五级拆库检索：整颗 LIB_Device 缺失或局部有差异，用 `LIB_Symbol.search` 搜同系列/近脚数符号，用 `LIB_Footprint.search` 按封装名、Pitch、体宽搜标准基底。另存 `*_MOD`、`*_MIRRORED` 或 `*_INVERTED`，只改差异脚、局部焊盘、EPAD、定位孔。用 `lib_Symbol.getDocumentSource` / `lib_Footprint.getDocumentSource` 取原件 esym / efoo，结构化修改差异。
+2. 第五级拆库检索：整颗 LIB_Device 缺失或局部有差异，结合 `.pcb-plus-official/easyeda-api-skill/SKILL.md` 与 `.pcb-plus-official/easyeda-cli-skill/SKILL.md`，用 `LIB_Symbol.search` 搜同系列/近脚数符号，用 `LIB_Footprint.search` 按封装名、Pitch、体宽搜标准基底。
+  另存 `*_MOD`、`*_MIRRORED` 或 `*_INVERTED`，只改差异脚、局部焊盘、EPAD、定位孔。用 `lib_Symbol.getDocumentSource` / `lib_Footprint.getDocumentSource` 取原件 esym / efoo，按 `.pcb-plus-official/easyeda-format-skill/SKILL.md` 规范结构化修改并用 `validate.js` 校验格式。
   创建新 UUID 的派生 LIB_Device，绑定派生 symbol / footprint 的新 UUID，保留未改库项的引用。放置后从工程实例读回最终 Device、两项 UUID、脚号映射与焊盘几何，防止仍指向原商城件。
-3. 负责人确认前，派生件只存当前项目的元器件库。第 3 步派生件通过已批准的客户端 API 写工程库（Bridge /execute 或无头 CLI invoke 调 LIB_*）。对本地 .eprj3 使用 add-symbol.js / add-footprint.js 等非白名单脚本，须负责人单独点名，事前展示脚本全文与影响范围并获确认。客户端用 `getProjectLibraryUuid()` 定位当前工程库，验证可写，写后从该库独立读回派生件。宿主不支持直写时，保留候选与差异说明，上报宿主限制。任何个人库写入均须在负责人确认之后。
+3. 负责人确认前，派生件只存当前项目的元器件库。第 3 步派生件通过已批准的客户端 API 写工程库（`eext-run-api-gateway` Bridge `/execute` 或 `easyeda-client-cli` 无头 `invoke` 调 `LIB_*`）。
+  对本地 `.eprj3` 配合 `.pcb-plus-official/easyeda-eprj3-skill/SKILL.md` 使用 `add-symbol.js` / `add-footprint.js` 等非白名单脚本，须负责人单独点名，事前展示脚本全文与影响范围并获确认。客户端用 `getProjectLibraryUuid()` 定位当前工程库，验证可写，写后从该库独立读回派生件。宿主不支持直写时，保留候选与差异说明，上报宿主限制。任何个人库写入均须在负责人确认之后。
 4. 只调符号引脚分组、排布或丝印框，且焊盘物理图形、尺寸、脚号映射均未改，阶段内做完。改焊盘尺寸或形状、引脚↔焊盘映射、倒装或底视镜像，逐件列入第 3 步「库冻结清单」，收尾请项目负责人确认。确认前成果只留工程库；确认后按需以无冲突的新名复制进正式个人库。
 5. 仅当少数尺寸足以完整描述规则触点阵列，或近似件的未知槽孔、阻焊、钢网偏移难以安全剥离，才按手册参数化新建或走官方 inline / `{auto}` 后备流程。遵守 I007 手册确认要求，无可用基底时，分别记录符号库与封装库搜过的词及自建理由。
 
