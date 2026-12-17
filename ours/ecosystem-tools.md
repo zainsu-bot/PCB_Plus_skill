@@ -60,7 +60,7 @@ DeepPCB 等外部自动路由服务不在官方锁内，须负责人另外点名
 - **slice-pdf** 传 PDF、厂商、完整料号、封装与工程外 --out-dir，可选 --pages 2,6,32-34。空文本或扫描 PDF 由人指定页码并核原图。pin_truth、layout_rules 里的 candidates 须对照原文核实。
 - **check-library**（或 `check-approval --stage 3` 附 `--library-phase trial|freeze --bom --library-evidence`）核验第 3 步活动工程切换、库选择器类型（`id`/`uuid`/`path`/`sentinel`，禁止把 `project` 哨兵当路径）、保存关闭重开后首件唯一实例与符号/封装/引脚↔焊盘关联，以及同工程/格式/接口下的整份 BOM 逐项冻结；普通第 3 步开工仍用无附加库的 `check-approval --stage 3`。
 - [只读原理图取证脚本](scripts/export_schematic_evidence.js) 在第 4 步保存并重载后经 Bridge 或 `lceda-pro invoke --code-file` 执行，读回器件引脚外向朝向、导线折线、电源/地旗标（`netflag`）、信号端口（`netport`）、文本包围盒、网表与原生 ERC。
-- **check-schematic** 核验第 4 步锁定子技能执行证据、标准单脚扇出方向与 10 单位（100 mil）长度、符号类型（电源 `NetFlag:Power`、地 `NetFlag:Ground`、信号 `NetPort`）、多脚局部正交实体直连无悬空尾线、文字与器件体碰撞及重载网表逐脚一致性。确需放宽单脚扇出长度时，在 `fanout_waivers` 按 `位号.脚号` 注明 `length_units` 与非空 `reason`，未说明偏差一律阻断。
+- **check-schematic** 核验第 4 步锁定子技能执行证据、标准单脚扇出方向与 10 单位（100 mil）长度、符号类型（电源 `NetFlag:Power`、地 `NetFlag:Ground`、同页信号 `NetLabel`、跨页信号 `NetPort`）、多脚局部正交实体直连无悬空尾线、文字与器件体碰撞及重载网表逐脚一致性。同页跨功能框仍按同页要求 NetLabel。确需放宽单脚扇出长度时，在 `fanout_waivers` 按 `位号.脚号` 注明 `length_units` 与非空 `reason`，未说明偏差一律阻断。
 - **check-netlist** 支持专业版 components/props/pinInfoMap，或 parts 位号字典加 nets 网名到端点数组（如 U1.1）。仅收含 components 或 parts 的 JSON 网表；跨网双端电阻逐字段解析：已知零欧（含 0R0）按桥接审批；至少有一项已知非零（如 4R7、10K）且无零欧项才按普通电阻放行；阻值未知（如仅封装名 RES_0603）直接阻断。0Ω、电感及磁珠跨网边须逐条列入 --allow-bridged-pair（如 AGND:GND,VBUS:VIN，无序匹配）。
   测试点可用 --allow-single-pin-prefix TP_,TEST_ 显式放行单脚网前缀。parts 中 Value/value（含 props 内字段）用于辨认 0Ω；bridged_domains 列出经两端元件相通的网络组。
 - [只读取证脚本](scripts/export_board_evidence.js) 可用 Bridge 或 lceda-pro invoke --code-file 执行。保留绝对坐标与独立原点偏移。核实封装资料后补标数字编号的 EPAD，按冻结规格加入关键路径 requests 和 clearance_mm。真实投板开启 require_outline_and_drill。

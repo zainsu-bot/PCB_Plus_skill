@@ -29,7 +29,10 @@
 
 每次写前核 stage（字符串）、project（规范化绝对路径）、input（本步真实输入文件的 SHA256 摘要项）、quote、at（ISO 时间）、official（实际使用的仓库及[锁定 commit](official.lock)，全量入口见[生态工具](ecosystem-tools.md)）。
   其中**第 4 步** `official` 必含 `easyeda-enhanced-schematic-skill`，且必须加载磁盘锁定文件 `.pcb-plus-official/easyeda-enhanced-schematic-skill/SKILL.md`。
-  在台账 `subskills["easyeda-enhanced-schematic-skill"]` 或外部 `--subskill-evidence` 记录其 `version`、`path`、`sha256`、`commit` 及 `execution`（`fanout_offset_units: 10`、`channel`、`power_symbol: "NetFlag:Power"`、`ground_symbol: "NetFlag:Ground"`、`signal_symbol: "NetPort"`，可选 `script_path`/`script_sha256`）。
+  在台账 `subskills["easyeda-enhanced-schematic-skill"]` 或外部 `--subskill-evidence` 记录其 `version`、`path`、`sha256`、`commit` 及 `execution`
+  （`fanout_offset_units: 10`、`channel`、`power_symbol: "NetFlag:Power"`、`ground_symbol: "NetFlag:Ground"`、
+  `signal_symbol: "NetLabel:same-page;NetPort:cross-page"`，可选 `script_path`/`script_sha256`）。
+  只写 `NetPort` 的旧执行证据不能通过第 4 步。
   缺失或跳过时 `check-approval --stage 4` 直接报错阻断；**第 5 步** `official` 必含 `easyeda-schematic-review-skill` 并核实磁盘锁定文件存在。
   check-approval 默认读取技能台账；可用 --approvals 指定被核工程目录外的项目台账，同样核对 7step-v2 与技能锁文件，实算 --project 活工程哈希，逐项核对台账全部摘要。--input-file 必填且须对应所声明的摘要；仅 project-sha256 或指定该标签时必须传工程本体。
   --input-tag 限定输入角色，--enet-file 可另传网表。人工另核真实活动文档、输入版本、实际调用仓库集合。工具通过仅表示记录匹配。

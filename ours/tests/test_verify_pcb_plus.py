@@ -621,6 +621,70 @@ class Checks(unittest.TestCase):
         v3_res = self.cli("check-library", True, project=eprj3_root, bom=bom_path, evidence=ev_v3_freeze, phase="freeze")
         self.assertEqual((v3_res["format"], v3_res["frozen_refs"]), ("eprj3", ["C1", "R1", "U1"]))
 
+        # 10. Slash-drift path, leftover non-BOM R_TEST, blind timeout retry, and dual-view readback binding.
+        if proj_eprj2.as_posix() != str(proj_eprj2):
+            assert_blocks_freeze(lambda d: d["reopened"].update(path=proj_eprj2.as_posix()))
+        assert_blocks_freeze(lambda d: d["reopened"].update(
+            instances=[u1_instance, dict(u1_instance, ref="R_TEST", instance_id="inst_r_test")]
+        ))
+        assert_blocks_freeze(lambda d: d["batch"].update(
+            instances=[u1_instance, dict(u1_instance, ref="R_TEST", instance_id="inst_r_test")]
+        ), trial_also_fails=False)
+        assert_blocks_freeze(lambda d: d["copy"].update(timeouts=1))
+        assert_blocks_freeze(lambda d: d["batch"]["copy"].update(timeouts=1), trial_also_fails=False)
+        assert_blocks_freeze(lambda d: d["reopened"].update(
+            readback_library={"kind": "uuid", "value": "550e8400-e29b-41d4-a716-446655440000"}
+        ))
+        assert_blocks_freeze(lambda d: d["batch"]["parts"]["R1"].update(
+            readback_library={"kind": "uuid", "value": "550e8400-e29b-41d4-a716-446655440000"}
+        ), trial_also_fails=False)
+
+        # Dual-channel (.eprj2 uuid copy + 'project' sentinel Device.create fallback after timeout diff) passes when verified.
+        proj_eprj2.write_bytes(b"frozen-all-bom-eprj2")
+        dual_ev = copy.deepcopy(freeze_evidence)
+        uuid_lib = {"kind": "uuid", "value": "137c41ba7993d4ce75afa98a6d9121796085bf8139588cb5be6b647939a3734f"}
+        sent_lib = {"kind": "sentinel", "value": "project"}
+        dual_ev["copy"].update(library=uuid_lib, timeouts=1, inventory_before_retry=True)
+        dual_ev["reopened"]["readback_library"] = uuid_lib
+        r1_inst = {
+            "ref": "R1", "instance_id": "inst_r1_1", "mpn": bom["R1"]["mpn"],
+            "device_id": "proj_dev_r1", "symbol_id": "proj_sym_r1", "footprint_id": "proj_fp_r1",
+            "pins": bom["R1"]["pins"], "pads": bom["R1"]["pads"], "pin_to_pads": bom["R1"]["pin_to_pads"],
+        }
+        dual_ev["additional_trials"] = [{
+            "ref": "R1",
+            "copy": {
+                "api": "lib_Device.create", "library": sent_lib,
+                "source_device_id": bom["R1"]["source_device_id"],
+                "device_id": "proj_dev_r1", "symbol_id": "proj_sym_r1", "footprint_id": "proj_fp_r1",
+            },
+            "place": {
+                "api": "sch_SourcePrimitiveComponent.add", "library": sent_lib,
+                "device_id": "proj_dev_r1", "instance_id": "inst_r1_1",
+            },
+            "saved": True, "closed": True,
+            "reopened": {
+                "path": str(proj_eprj2), "format": "eprj2", "project_id": "proj_uuid_1001",
+                "session": "sess_reopen_3", "readback_library": sent_lib,
+                "instances": [u1_instance, r1_inst],
+            },
+        }]
+        dual_ev["batch"]["copy"] = {"api": "lib_Device.copy", "library": uuid_lib, "timeouts": 1, "inventory_before_retry": True}
+        dual_ev["batch"]["parts"]["U1"]["readback_library"] = uuid_lib
+        dual_ev["batch"]["parts"]["C1"]["readback_library"] = uuid_lib
+        dual_ev["batch"]["parts"]["R1"].update(
+            copy={"api": "lib_Device.create", "library": sent_lib},
+            place={"api": "sch_SourcePrimitiveComponent.add", "library": sent_lib},
+            readback_library=sent_lib,
+        )
+        self.cli("check-library", True, project=proj_eprj2, bom=bom_path,
+                 evidence=self.data("dual_ok.json", dual_ev), phase="freeze")
+        # Mixing sentinel readback on a uuid-written part in dual mode MUST fail:
+        dual_bad = copy.deepcopy(dual_ev)
+        dual_bad["batch"]["parts"]["C1"]["readback_library"] = sent_lib
+        self.cli("check-library", False, project=proj_eprj2, bom=bom_path,
+                 evidence=self.data("dual_bad_rb.json", dual_bad), phase="freeze")
+
     def test_approval_cli_sources(self):
         src=self.data("snapshot",{})
         base=[sys.executable,"-B",str(SCRIPT),"check-approval","--project",str(self.root/"a.eprj3"),"--stage","3"]
@@ -1495,7 +1559,7 @@ class Checks(unittest.TestCase):
                 "fanout_offset_units": 10,
                 "power_symbol": "NetFlag:Power",
                 "ground_symbol": "NetFlag:Ground",
-                "signal_symbol": "NetPort:BI",
+                "signal_symbol": "NetLabel:same-page;NetPort:cross-page",
             },
         }
 
@@ -1609,7 +1673,7 @@ class Checks(unittest.TestCase):
                 srot = 0 if rot == 90 else (270 if rot == 0 else (90 if rot == 180 else rot))
                 add_sym("netflag", "Power", net, tx, ty, srot)
             else:
-                add_sym("netport", "BI", net, tx, ty, rot)
+                add_sym("netlabel", "Label", net, tx, ty, rot)
 
         def record_comp(ref, x, y, pins, pin_net_map):
             components.append({"ref": ref, "x": x, "y": y, "rotation": 0, "pins": pins})
@@ -1678,13 +1742,13 @@ class Checks(unittest.TestCase):
             add_wire([475, 520, 410, 520], "XIN")
         else:
             add_wire([475, 520, 465, 520], "XIN")
-            add_sym("netport", "BI", "XIN", 465, 520, 180)
+            add_sym("netlabel", "Label", "XIN", 465, 520, 180)
         add_wire([650, 540, 765, 540, 765, 505], "XOUT")
         if bare_labels:
             add_wire([765, 540, 830, 540], "XOUT")
         else:
             add_wire([765, 540, 775, 540], "XOUT")
-            add_sym("netport", "BI", "XOUT", 775, 540, 0)
+            add_sym("netlabel", "Label", "XOUT", 775, 540, 0)
         add_wire([590, 540, 560, 540, 560, 590, 690, 590, 690, 520, 650, 520], "GND")
         add_wire([690, 520, 690, 445], "GND")
         add_sym("netflag", "Ground", "GND", 690, 445, 0)
@@ -1872,8 +1936,16 @@ class Checks(unittest.TestCase):
         const p6 = obj({ PinNumber: '6', PinName: 'GND', X: 460, Y: 780, Rotation: 0, NoConnected: false });
         const u1 = obj({ PrimitiveId: 'c1', ComponentType: 'part', Designator: 'U1', X: 610, Y: 810, Rotation: 0 });
         const u2 = obj({ PrimitiveId: 'c2', ComponentType: 'part', Designator: 'U2', X: 430, Y: 790, Rotation: 0 });
-        const port1 = obj({ PrimitiveId: 'sp1', ComponentType: 'netport', Designator: null, Net: 'SIG', Symbol: { name: 'Port-BI' }, X: 540, Y: 800, Rotation: 180 });
-        const port2 = obj({ PrimitiveId: 'sp2', ComponentType: 'netport', Designator: null, Net: 'SIG', Symbol: { name: 'Port-BI' }, X: 390, Y: 800, Rotation: 180 });
+        // Single-sided 1x2 collinear header J1 (both pins on right edge x=300, inward raw_rotation=180 -> outward 0)
+        const jp1 = obj({ PinNumber: '1', PinName: '5V', X: 300, Y: 780, Rotation: 180, NoConnected: false });
+        const jp2 = obj({ PinNumber: '2', PinName: 'GND', X: 300, Y: 800, Rotation: 180, NoConnected: false });
+        const j1 = obj({ PrimitiveId: 'cj1', ComponentType: 'part', Designator: 'J1', X: 280, Y: 790, Rotation: 0 });
+        const pwr3 = obj({ PrimitiveId: 'sv3', ComponentType: 'netflag', Designator: null, Net: '5V', Symbol: { name: 'Power-VCC' }, X: 310, Y: 780, Rotation: 270 });
+        const gnd3 = obj({ PrimitiveId: 'sg3', ComponentType: 'netflag', Designator: null, Net: 'GND', Symbol: { name: 'Ground-GND' }, X: 310, Y: 800, Rotation: 90 });
+        const wj1 = obj({ PrimitiveId: 'wj1', Net: '5V', Line: [300, 780, 310, 780] });
+        const wj2 = obj({ PrimitiveId: 'wj2', Net: 'GND', Line: [300, 800, 310, 800] });
+        const port1 = obj({ PrimitiveId: 'sp1', ComponentType: 'netlabel', Designator: null, Net: 'SIG', Symbol: { name: 'NetLabel' }, X: 540, Y: 800, Rotation: 180 });
+        const port2 = obj({ PrimitiveId: 'sp2', ComponentType: 'netlabel', Designator: null, Net: 'SIG', Symbol: { name: 'NetLabel' }, X: 390, Y: 800, Rotation: 180 });
         const gnd = obj({ PrimitiveId: 'sg1', ComponentType: 'netflag', Designator: null, Net: 'GND', Symbol: { name: 'Ground-GND' }, X: 680, Y: 800, Rotation: 90 });
         const gnd2 = obj({ PrimitiveId: 'sg2', ComponentType: 'netflag', Designator: null, Net: 'GND', Symbol: { name: 'Ground-GND' }, X: 470, Y: 780, Rotation: 90 });
         const pwr = obj({ PrimitiveId: 'sv1', ComponentType: 'netflag', Designator: null, Net: '5V', Symbol: { name: 'Power-VCC' }, X: 470, Y: 800, Rotation: 270 });
@@ -1888,17 +1960,19 @@ class Checks(unittest.TestCase):
           version: '2.0.0',
           components: {
             g1: { props: { Designator: 'U1' }, pinInfoMap: { '1': { number: '1', net: 'SIG' }, '2': { number: '2', net: 'GND' }, '5': { number: '5', net: '5V' } } },
-            g2: { props: { Designator: 'U2' }, pinInfoMap: { '3': { number: '3', net: 'SIG' }, '4': { number: '4', net: '5V' }, '6': { number: '6', net: 'GND' } } }
+            g2: { props: { Designator: 'U2' }, pinInfoMap: { '3': { number: '3', net: 'SIG' }, '4': { number: '4', net: '5V' }, '6': { number: '6', net: 'GND' } } },
+            gj: { props: { Designator: 'J1' }, pinInfoMap: { '1': { number: '1', net: '5V' }, '2': { number: '2', net: 'GND' } } }
           }
         };
         const eda = {
           dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: 'page1', documentType: 1 }) },
           dmt_Project: { getCurrentProjectInfo: async () => ({ uuid: 'proj1', friendlyName: 'Demo' }) },
+          sch_Primitive: { getPrimitivesBBox: async ([id]) => id === 'cj1' ? ({ minX: 260, minY: 770, maxX: 300, maxY: 810 }) : null },
           sch_PrimitiveComponent: {
-            getAll: async () => [u1, u2, port1, port2, gnd, gnd2, pwr, pwr2],
-            getAllPinsByPrimitiveId: async id => id === 'c1' ? [p1, p2, p5] : [p3, p4, p6]
+            getAll: async () => [u1, u2, j1, port1, port2, gnd, gnd2, gnd3, pwr, pwr2, pwr3],
+            getAllPinsByPrimitiveId: async id => id === 'c1' ? [p1, p2, p5] : (id === 'c2' ? [p3, p4, p6] : [jp1, jp2])
           },
-          sch_PrimitiveWire: { getAll: async () => [w1, w2, w5, w3, w4, w6] },
+          sch_PrimitiveWire: { getAll: async () => [w1, w2, w5, w3, w4, w6, wj1, wj2] },
           sch_PrimitiveText: { getAll: async () => [] },
           sch_PrimitiveAttribute: { getAll: async () => [] },
           sch_PrimitiveRectangle: { getAll: async () => [] },
@@ -1909,9 +1983,49 @@ class Checks(unittest.TestCase):
         """
         exported = json.loads(subprocess.check_output(["node", "-e", mock, str(script)], text=True))
         self.assertEqual([p["rotation"] for p in exported["components"][0]["pins"]], [180, 0, 0])
+        self.assertEqual([p["rotation"] for p in exported["components"][2]["pins"]], [0, 0])
         exported["subskill"] = self._stage4_subskill_evidence()
         res = self.cli("check-schematic", True, schematic=self.data("exported_sch.json", exported))
         self.assertTrue(res["ok"])
+
+    def _scope_sheet(self, page_b, kind):
+        def pin(ref, number, x, y, rot, page):
+            return {"ref": ref, "x": x, "y": y, "rotation": 0, "page": page, "pins": [
+                {"number": number, "name": number, "x": x, "y": y, "rotation": rot, "no_connect": False}]}
+        dx = verify.SCH_FANOUT_VECTORS[0][0]
+        return {
+            "subskill": self._stage4_subskill_evidence(),
+            "components": [
+                pin("U1", "1", 0, 0, 0, "P1"),
+                pin("U2", "1", 200, 0, 180, page_b),
+            ],
+            "net_symbols": [
+                {"id": "a", "kind": kind, "sub_type": "Label" if kind == "netlabel" else "BI",
+                 "net": "UP_DP", "x": 10, "y": 0, "rotation": 0, "page": "P1"},
+                {"id": "b", "kind": kind, "sub_type": "Label" if kind == "netlabel" else "BI",
+                 "net": "UP_DP", "x": 190, "y": 0, "rotation": 180, "page": page_b},
+            ],
+            "wires": [
+                {"id": "w1", "net": "UP_DP", "line": [[0, 0, 10 * dx, 0]]},
+                {"id": "w2", "net": "UP_DP", "line": [[200, 0, 190, 0]]},
+            ],
+            "texts": [],
+            "erc": [],
+            "netlist": {"components": {
+                "u1": {"props": {"Designator": "U1"}, "pinInfoMap": {"1": {"number": "1", "net": "UP_DP"}}},
+                "u2": {"props": {"Designator": "U2"}, "pinInfoMap": {"1": {"number": "1", "net": "UP_DP"}}},
+            }},
+        }
+
+    def test_same_page_netlabel_and_cross_page_netport(self):
+        same_ok = self.cli("check-schematic", True, schematic=self.data("same_label.json", self._scope_sheet("P1", "netlabel")))
+        self.assertEqual(same_ok["issues"], [])
+        same_bad = self.cli("check-schematic", False, schematic=self.data("same_port.json", self._scope_sheet("P1", "netport")))
+        self.assertIn("same_page_signal_used_netport", {row[0] for row in same_bad["issues"]})
+        cross_ok = self.cli("check-schematic", True, schematic=self.data("cross_port.json", self._scope_sheet("P2", "netport")))
+        self.assertEqual(cross_ok["issues"], [])
+        cross_bad = self.cli("check-schematic", False, schematic=self.data("cross_label.json", self._scope_sheet("P2", "netlabel")))
+        self.assertIn("cross_page_signal_used_netlabel", {row[0] for row in cross_bad["issues"]})
 
 
 class Repository(unittest.TestCase):

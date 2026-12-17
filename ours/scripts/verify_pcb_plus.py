@@ -185,7 +185,9 @@ def validate_stage4_subskill_record(raw, spec, *, require_commit=False):
     require(clean_line(execution.get("channel")), "stage_4_subskill_channel_required")
     require(execution.get("power_symbol") in ("NetFlag:Power", "netflag:Power", "Power")
             and execution.get("ground_symbol") in ("NetFlag:Ground", "netflag:Ground", "Ground")
-            and execution.get("signal_symbol") in ("NetPort", "NetPort:BI", "NetPort:IN", "NetPort:OUT", "netport"),
+            and execution.get("signal_symbol") in (
+                "NetLabel:same-page;NetPort:cross-page",
+                "same-page:NetLabel;cross-page:NetPort"),
             "stage_4_subskill_symbol_policy_invalid")
     if "script_path" in execution and execution["script_path"] is not None:
         script_path = Path(str(execution["script_path"])).expanduser().resolve(strict=True)
@@ -574,8 +576,8 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
                     ext_sub = unwrap_subskill_record(ext_subskill_data, "easyeda-enhanced-schematic-skill")
                     require(inline_sub is not None or ext_sub is not None,
                             "stage_4_subskill_evidence_required: load and execute locked easyeda-enhanced-schematic-skill/SKILL.md")
-                    verified_inline = validate_stage4_subskill_record(inline_sub, subskill_spec) if inline_sub is not None else None
-                    verified_ext = validate_stage4_subskill_record(ext_sub, subskill_spec) if ext_sub is not None else None
+                    verified_inline = validate_stage4_subskill_record(inline_sub, subskill_spec, require_commit=True) if inline_sub is not None else None
+                    verified_ext = validate_stage4_subskill_record(ext_sub, subskill_spec, require_commit=True) if ext_sub is not None else None
                     if verified_inline and verified_ext:
                         require(verified_inline == verified_ext, "stage_4_subskill_evidence_conflict")
                     verified_subskills["easyeda-enhanced-schematic-skill"] = verified_ext or verified_inline
@@ -603,7 +605,7 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
     return result
 
 
-UUID_VALUE = re.compile(r"[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+UUID_VALUE = re.compile(r"[0-9a-fA-F]{32}|[0-9a-fA-F]{64}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 SHA256_VALUE = re.compile(r"[0-9a-f]{64}")
 
 
@@ -667,7 +669,7 @@ def verify_library_evidence(project_arg, bom_arg, evidence_arg, phase):
     require(active.get("source") not in ("open_return", "create_return", "cached"),
             "active project must come from live editor query")
     for label, snapshot in (("active", active), ("reopened", reopened)):
-        require(same_project(snapshot.get("path"))
+        require(same_project(snapshot.get("path")) and snapshot["path"] == created["path"]
                 and clean_line(snapshot.get("format")) and snapshot["format"].casefold() == fmt.casefold()
                 and clean_line(snapshot.get("project_id")) and snapshot["project_id"] == created["project_id"],
                 f"{label} project mismatch")
@@ -705,14 +707,30 @@ def verify_library_evidence(project_arg, bom_arg, evidence_arg, phase):
         if "source_library" in op and op["source_library"] is not None:
             check_selector(op["source_library"])
 
+    def check_copy_retry(op):
+        timeouts = op.get("timeouts", 0)
+        attempts = op.get("attempts", 1)
+        require(type(timeouts) is int and timeouts >= 0 and type(attempts) is int and attempts >= 1,
+                "invalid copy retry counters")
+        if op.get("inventory_before_retry") is False or (
+            (timeouts > 0 or attempts > 1) and op.get("inventory_before_retry") is not True
+        ):
+            raise ValueError("copy timeout or retry requires persisted inventory diff before retry")
+
+    def check_place_retry(op):
+        attempts = op.get("attempts", 1)
+        require(type(attempts) is int and attempts >= 1, "invalid place attempts")
+        if op.get("reread_before_retry") is False or (attempts > 1 and op.get("reread_before_retry") is not True):
+            raise ValueError("temporary invisibility requires instance reread before retry")
+
+    def op_sig(op):
+        return (op["api"], op["library"]["kind"], op["library"]["value"])
+
     copy_op, place_op = trial.get("copy"), trial.get("place")
     for op in (copy_op, place_op):
         check_interface(op)
-    if place_op.get("reread_before_retry") is False or (
-        type(place_op.get("attempts", 1)) is int and place_op.get("attempts", 1) > 1
-        and place_op.get("reread_before_retry") is not True
-    ):
-        raise ValueError("temporary invisibility requires instance reread before retry")
+    check_copy_retry(copy_op)
+    check_place_retry(place_op)
     require(clean_line(copy_op.get("device_id")) and copy_op["device_id"] == place_op.get("device_id"),
             "placement must use the copied device")
     require(clean_line(copy_op.get("symbol_id")) and clean_line(copy_op.get("footprint_id"))
@@ -744,36 +762,92 @@ def verify_library_evidence(project_arg, bom_arg, evidence_arg, phase):
     require(clean_line(ref) and ref in bom, "trial designator absent from BOM")
     require(clean_line(copy_op.get("source_device_id")) and copy_op["source_device_id"] == bom[ref]["source_device_id"],
             "copy source mismatch")
-    instances = reopened.get("instances")
-    require(isinstance(instances, list), "reopened instances list required")
-    seen_instance_ids = set()
-    for item in instances:
-        require(isinstance(item, dict) and clean_line(item.get("ref")) and not item["ref"].endswith("?")
-                and clean_line(item.get("instance_id")),
-                "invalid reopened instance record")
-        require(item["instance_id"] not in seen_instance_ids, "duplicate reopened instance_id")
-        seen_instance_ids.add(item["instance_id"])
-    matches = [item for item in instances if item["ref"] == ref]
-    require(len(matches) == 1, "expected one reopened target instance")
-    instance = matches[0]
-    check_part(ref, instance)
-    require(instance["device_id"] == copy_op["device_id"]
-            and instance["instance_id"] == place_op["instance_id"],
-            "reopened instance mismatch")
-    for key in ("symbol_id", "footprint_id"):
-        require(instance[key] == copy_op[key], "reopened " + key + " mismatch")
+    def check_canvas_instances(instances, label, *, unique_refs=False):
+        require(isinstance(instances, list), f"{label} instances list required")
+        seen_instance_ids, seen_refs = set(), set()
+        for item in instances:
+            require(isinstance(item, dict) and clean_line(item.get("ref")) and not item["ref"].endswith("?")
+                    and clean_line(item.get("instance_id")),
+                    f"invalid {label} instance record")
+            require(item["ref"] in bom, f"non-BOM trial instance on canvas: {item['ref']}")
+            require(item["instance_id"] not in seen_instance_ids, f"duplicate {label} instance_id")
+            seen_instance_ids.add(item["instance_id"])
+            if unique_refs:
+                require(item["ref"] not in seen_refs, f"duplicate {label} designator: {item['ref']}")
+                seen_refs.add(item["ref"])
+
+    def verify_trial_instance(t_ref, t_copy, t_place, t_reopened):
+        if "readback_library" in t_reopened and t_reopened["readback_library"] is not None:
+            check_selector(t_reopened["readback_library"])
+            require(t_reopened["readback_library"] == t_copy["library"],
+                    "readback_library must match write copy.library")
+        instances = t_reopened.get("instances")
+        check_canvas_instances(instances, "reopened")
+        matches = [item for item in instances if item["ref"] == t_ref]
+        require(len(matches) == 1, "expected one reopened target instance")
+        inst = matches[0]
+        check_part(t_ref, inst)
+        require(inst["device_id"] == t_copy["device_id"] and inst["instance_id"] == t_place["instance_id"],
+                "reopened instance mismatch")
+        for key in ("symbol_id", "footprint_id"):
+            require(inst[key] == t_copy[key], "reopened " + key + " mismatch")
+        return inst
+
+    trial_instances = {ref: verify_trial_instance(ref, copy_op, place_op, reopened)}
+    verified_copy = {op_sig(copy_op)}
+    verified_place = {op_sig(place_op)}
+
+    extra_trials = trial.get("additional_trials", [])
+    require(isinstance(extra_trials, list), "additional_trials must be a list")
+    for et in extra_trials:
+        require(isinstance(et, dict) and et.get("saved") is True and et.get("closed") is True,
+                "additional trial requires saved and closed reload")
+        et_ref = et.get("ref")
+        require(clean_line(et_ref) and et_ref in bom, "additional trial designator absent from BOM")
+        et_copy, et_place, et_reopen = et.get("copy"), et.get("place"), et.get("reopened")
+        for op in (et_copy, et_place):
+            check_interface(op)
+        check_copy_retry(et_copy)
+        check_place_retry(et_place)
+        require(clean_line(et_copy.get("source_device_id"))
+                and et_copy["source_device_id"] == bom[et_ref]["source_device_id"],
+                "additional trial copy source mismatch")
+        require(clean_line(et_copy.get("device_id")) and et_copy["device_id"] == et_place.get("device_id")
+                and clean_line(et_copy.get("symbol_id")) and clean_line(et_copy.get("footprint_id"))
+                and clean_line(et_place.get("instance_id")),
+                "invalid additional trial device or instance ids")
+        require(isinstance(et_reopen, dict) and same_project(et_reopen.get("path"))
+                and et_reopen["path"] == created["path"]
+                and clean_line(et_reopen.get("format")) and et_reopen["format"].casefold() == fmt.casefold()
+                and clean_line(et_reopen.get("project_id")) and et_reopen["project_id"] == created["project_id"]
+                and clean_line(et_reopen.get("session"))
+                and et_reopen["session"] not in (active["session"], et.get("active_session", "")),
+                "additional trial reopen mismatch")
+        trial_instances[et_ref] = verify_trial_instance(et_ref, et_copy, et_place, et_reopen)
+        verified_copy.add(op_sig(et_copy))
+        verified_place.add(op_sig(et_place))
 
     if phase == "freeze":
         batch = trial.get("batch")
         require(isinstance(batch, dict), "missing batch freeze evidence")
-        require(same_project(batch.get("path"))
+        require(same_project(batch.get("path")) and batch["path"] == created["path"]
                 and clean_line(batch.get("format")) and batch["format"].casefold() == fmt.casefold()
                 and clean_line(batch.get("project_id")) and batch["project_id"] == created["project_id"],
                 "batch project mismatch")
-        for op_name, verified in (("copy", copy_op), ("place", place_op)):
-            batch_op = batch.get(op_name)
-            check_interface(batch_op)
-            require(all(batch_op[k] == verified[k] for k in ("api", "library")), "batch interface changed")
+        batch_copy, batch_place = batch.get("copy"), batch.get("place")
+        check_interface(batch_copy)
+        check_interface(batch_place)
+        check_copy_retry(batch_copy)
+        check_place_retry(batch_place)
+        require(op_sig(batch_copy) in verified_copy and op_sig(batch_place) in verified_place,
+                "batch interface changed")
+        if "readback_library" in batch and batch["readback_library"] is not None:
+            check_selector(batch["readback_library"])
+            if len(verified_copy) == 1:
+                require(batch["readback_library"] == batch_copy["library"],
+                        "batch readback_library must match copy.library")
+        if "instances" in batch and batch["instances"] is not None:
+            check_canvas_instances(batch["instances"], "batch", unique_refs=True)
         rows = batch.get("parts")
         require(isinstance(rows, dict) and set(rows) == set(bom), "incomplete BOM freeze")
         for designator, row in rows.items():
@@ -786,13 +860,23 @@ def verify_library_evidence(project_arg, bom_arg, evidence_arg, phase):
             if "format" in row:
                 require(clean_line(row["format"]) and row["format"].casefold() == fmt.casefold(),
                         "frozen part format mismatch: " + designator)
-            for op_name, verified in (("copy", copy_op), ("place", place_op)):
-                if op_name in row and row[op_name] is not None:
-                    check_interface(row[op_name])
-                    require(all(row[op_name][k] == verified[k] for k in ("api", "library")),
-                            "frozen part interface changed: " + designator)
-        require(all(rows[ref][k] == instance[k] for k in ("device_id", "symbol_id", "footprint_id")),
-                "frozen first article changed")
+            eff_copy = batch_copy
+            if "copy" in row and row["copy"] is not None:
+                check_interface(row["copy"])
+                check_copy_retry(row["copy"])
+                require(op_sig(row["copy"]) in verified_copy, "frozen part interface changed: " + designator)
+                eff_copy = row["copy"]
+            if "place" in row and row["place"] is not None:
+                check_interface(row["place"])
+                check_place_retry(row["place"])
+                require(op_sig(row["place"]) in verified_place, "frozen part interface changed: " + designator)
+            if len(verified_copy) > 1 or ("readback_library" in row and row["readback_library"] is not None):
+                check_selector(row.get("readback_library"))
+                require(row["readback_library"] == eff_copy["library"],
+                        "frozen part readback_library must match its write library: " + designator)
+        for t_ref, t_inst in trial_instances.items():
+            require(all(rows[t_ref][k] == t_inst[k] for k in ("device_id", "symbol_id", "footprint_id")),
+                    "frozen first article changed: " + t_ref)
         require(isinstance(batch.get("project_sha256"), str)
                 and SHA256_VALUE.fullmatch(batch["project_sha256"]) is not None,
                 "invalid batch project_sha256")
@@ -2261,8 +2345,11 @@ def schematic(a, *, lock_path=SKILL_ROOT/"ours/official.lock"):
                 nc_pins_at_vertex[pt].append(rec)
             else:
                 pins_at_vertex[pt].append(rec)
+        page = str(comp.get("page") or "P1").strip() or "P1"
+        for rec in parsed_pins:
+            rec["page"] = page
         comp_map[ref] = {"ref": ref, "primitive_id": str(comp.get("primitive_id") or ""),
-                         "x": cx, "y": cy, "rotation": crot, "pins": parsed_pins}
+                         "x": cx, "y": cy, "rotation": crot, "page": page, "pins": parsed_pins}
         if comp.get("body_bbox") is not None:
             comp_bodies[ref] = sch_box_tuple(comp["body_bbox"])
         elif comp.get("bbox") is not None:
@@ -2287,7 +2374,7 @@ def schematic(a, *, lock_path=SKILL_ROOT/"ours/official.lock"):
         require(isinstance(s, dict), "invalid net_symbol")
         sid = str(s.get("id") or f"sym_{idx}")
         kind = str(s.get("kind") or "").strip()
-        require(kind in ("netflag", "netport", "offPageConnector"), f"invalid net_symbol kind: {kind}")
+        require(kind in ("netflag", "netlabel", "netport", "offPageConnector"), f"invalid net_symbol kind: {kind}")
         sub_type = str(s.get("sub_type") or ("BI" if kind != "netflag" else "Power")).strip()
         snet = str(s.get("net") or "").strip()
         require(bool(snet), f"net_symbol missing net: {sid}")
@@ -2295,6 +2382,7 @@ def schematic(a, *, lock_path=SKILL_ROOT/"ours/official.lock"):
         srot = sch_norm_angle(s.get("rotation", 0))
         rec = {"id": sid, "label_id": f"{sid}:{snet}", "kind": kind, "sub_type": sub_type,
                "net": snet, "x": pt[0], "y": pt[1], "pt": pt, "rotation": srot,
+               "page": str(s.get("page") or "P1").strip() or "P1",
                "bbox": sch_box_tuple(s["bbox"]) if s.get("bbox") is not None else None}
         symbols.append(rec)
         syms_at_vertex[pt].append(rec)
@@ -2400,18 +2488,26 @@ def schematic(a, *, lock_path=SKILL_ROOT/"ours/official.lock"):
             return sym["kind"] == "netflag" and sym["sub_type"] in ("Ground", "AnalogGround", "ProtectGround")
         if net_role == "power":
             return sym["kind"] == "netflag" and sym["sub_type"] == "Power"
-        return sym["kind"] in ("netport", "offPageConnector")
+        if net_role == "signal-same-page":
+            return sym["kind"] == "netlabel"
+        if net_role == "signal-cross-page":
+            return sym["kind"] in ("netport", "offPageConnector")
+        return False
 
     def expected_symbol_label(net_role):
         if net_role == "ground":
             return "NetFlag:Ground"
         if net_role == "power":
             return "NetFlag:Power"
-        return "NetPort"
+        if net_role == "signal-same-page":
+            return "NetLabel"
+        if net_role == "signal-cross-page":
+            return "NetPort"
+        return "NetLabel"
 
     def valid_symbol_rotation(sym, outward_rot):
         srot = sym["rotation"]
-        if sym["kind"] in ("netport", "offPageConnector"):
+        if sym["kind"] in ("netport", "netlabel", "offPageConnector"):
             return srot == outward_rot
         if srot == outward_rot:
             return True
@@ -2461,6 +2557,8 @@ def schematic(a, *, lock_path=SKILL_ROOT/"ours/official.lock"):
 
         for sym in c_syms:
             role = classify_schematic_net(sym["net"], power_set, ground_set, signal_set)
+            if role == "signal":
+                continue
             if not valid_symbol_for_net(sym, role):
                 issues.append(["wrong_net_symbol_type", sym["label_id"],
                                {"net": sym["net"], "expected": expected_symbol_label(role),
@@ -2532,11 +2630,31 @@ def schematic(a, *, lock_path=SKILL_ROOT/"ours/official.lock"):
                                            {"expected_branch_rotation": branch_rot, "observed": sym["rotation"]}])
 
     for net_name, net_clusters in sorted(clusters_by_net.items()):
+        role = classify_schematic_net(net_name, power_set, ground_set, signal_set)
+        pages = set()
+        for cl in net_clusters:
+            for pin in cl["pins"]:
+                pages.add(pin.get("page") or "P1")
+            for sym in cl["symbols"]:
+                pages.add(sym.get("page") or "P1")
+        cross_page = len(pages) > 1
         if len(net_clusters) >= 2:
             for cl in net_clusters:
                 if not cl["symbols"]:
                     issues.append(["missing_cross_cluster_symbol", net_name,
-                                   {"pins": sorted(p["pin_id"] for p in cl["pins"])}])
+                                   {"pins": sorted(p["pin_id"] for p in cl["pins"]),
+                                    "pages": sorted(pages)}])
+        if role != "signal":
+            continue
+        scope = "signal-cross-page" if cross_page else "signal-same-page"
+        code = "cross_page_signal_used_netlabel" if cross_page else "same_page_signal_used_netport"
+        for cl in net_clusters:
+            for sym in cl["symbols"]:
+                if not valid_symbol_for_net(sym, scope):
+                    issues.append([code, sym["label_id"],
+                                   {"net": net_name, "pages": sorted(pages),
+                                    "expected": expected_symbol_label(scope),
+                                    "observed": f"{sym['kind']}:{sym['sub_type']}"}])
 
     # Text collision checks (explicit texts + synthesized NetFlag/NetPort labels when absent).
     raw_texts = data.get("texts") or []

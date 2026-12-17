@@ -10,3 +10,6 @@
 8. 显式调用 getBomFile("bom","csv")、getPickAndPlaceFile("cpl","csv","mm")；省略类型可能得到 XLSX。核实文件头、坐标原点和单位。
 9. startAutoRouting 线宽可有约 0.02 mil 量化偏差，网络名可能转为大写。按容差与大小写不敏感方式核对。铺铜前查焊盘口偶发 90° 拐角，对未锁定拐点做 45° 斜切并复核。
 10. 符号源文档 `.esym` 中 `PIN.rotation` 记录由端点指向符号本体的内向画线角，而画布扇出须沿远离器件中心的外向方向（`rot=0→+10x`、`180→-10x`、`90→+10y`、`270→-10y`）。编写扇出或取证脚本时对照器件引脚形心校验外向角，避免把短线反插进符号内部。
+11. 单文件 `.eprj2` 的活动工程 UUID 由打开时的路径字符串计算，正反斜杠混用会改变活动 UUID；创建、重开与冻结必须逐字符复用同一路径字符串。`LIB_Device.get` 在部分工程格式下不可用，改用 `Device.search` 配合写入时同一库选择器读回。
+12. `.eprj2` 内传工程 UUID 调 `Device.copy` 写顶层 `devices` 表，传哨兵 `'project'` 调 `Device.create` 写文档快照，两套视图互不自动同步。几何读回必须绑定写入时的同一 `library` 选择器；半离线 `Device.copy` 挂起或派生改库需切 `Symbol/Footprint + Device.create` 时，在 `additional_trials` 补做该通道首件重开核验。
+13. `lceda-pro invoke` 报 `REQUEST_TIMEOUT`（exit 3）只断开 CLI 等待，后台可能已异步落盘；重连后必须先只读盘点已落盘器件并按差集续做（记录 `inventory_before_retry: true`），严禁整批重跑。首件试放须直接用正式 BOM 位号，任何临时非 BOM 实例（如 `R_TEST`）会阻断库冻结。

@@ -40,13 +40,15 @@ return await (async () => {
     const r = (rot * Math.PI) / 180;
     return [Math.cos(r), Math.sin(r)];
   }
-  function outwardRotation(px, py, rawRot, cx, cy, pinCount) {
+  function outwardRotation(px, py, rawRot, centers) {
     const rot = normAngle(rawRot);
-    if (pinCount < 2 || !Number.isFinite(cx) || !Number.isFinite(cy)) return rot;
     const [ux, uy] = unitVec(rot);
-    const dot = (px - cx) * ux + (py - cy) * uy;
-    // Raw symbol PIN records encode inward drawing direction; normalize to outward fanout angle.
-    if (dot < -1e-3) return (rot + 180) % 360;
+    // Raw symbol PIN records encode inward drawing direction; fall back from pin centroid to bbox/origin for 1xN headers.
+    for (const center of centers) {
+      if (!center || !Number.isFinite(center[0]) || !Number.isFinite(center[1])) continue;
+      const dot = (px - center[0]) * ux + (py - center[1]) * uy;
+      if (Math.abs(dot) > 1e-3) return dot < 0 ? (rot + 180) % 360 : rot;
+    }
     return rot;
   }
 
@@ -77,19 +79,20 @@ return await (async () => {
         raw_rotation: normAngle(tryCall(() => p.getState_Rotation()) ?? 0),
         no_connect: Boolean(tryCall(() => p.getState_NoConnected()) ?? false),
       }));
-      const cx = parsedPins.length
-        ? parsedPins.reduce((s, p) => s + p.x, 0) / parsedPins.length
-        : x;
-      const cy = parsedPins.length
-        ? parsedPins.reduce((s, p) => s + p.y, 0) / parsedPins.length
-        : y;
+      const bbox = await getBBox(id);
+      const pinCenter = parsedPins.length >= 2
+        ? [parsedPins.reduce((s, p) => s + p.x, 0) / parsedPins.length,
+           parsedPins.reduce((s, p) => s + p.y, 0) / parsedPins.length]
+        : null;
+      const bboxCenter = bbox ? [(bbox.min_x + bbox.max_x) / 2, (bbox.min_y + bbox.max_y) / 2] : null;
+      const centers = [pinCenter, bboxCenter, [x, y]];
       const pins = parsedPins.map(p => ({
         ...p,
-        rotation: outwardRotation(p.x, p.y, p.raw_rotation, cx, cy, parsedPins.length),
+        rotation: outwardRotation(p.x, p.y, p.raw_rotation, centers),
       }));
-      const bbox = await getBBox(id);
       components.push({
         ref: designator,
+        page: pageUuid,
         primitive_id: id,
         x,
         y,
@@ -105,8 +108,9 @@ return await (async () => {
         ""
       );
       let kind = compType || "netflag";
-      if (!["netflag", "netport", "offPageConnector"].includes(kind)) {
+      if (!["netflag", "netlabel", "netport", "offPageConnector"].includes(kind)) {
         if (/port/i.test(symName)) kind = "netport";
+        else if (/label/i.test(symName)) kind = "netlabel";
         else if (net) kind = "netflag";
         else continue;
       }
@@ -124,6 +128,7 @@ return await (async () => {
       const bbox = await getBBox(id);
       net_symbols.push({
         id,
+        page: pageUuid,
         kind,
         sub_type,
         net,
@@ -149,7 +154,7 @@ return await (async () => {
       }
       return seg.map(number);
     });
-    wires.push({ id, net, line: polylines });
+    wires.push({ id, page: pageUuid, net, line: polylines });
   }
 
   const texts = [];
