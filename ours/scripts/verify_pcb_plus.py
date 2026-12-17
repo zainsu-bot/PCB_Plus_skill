@@ -451,6 +451,19 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
         require(project.is_absolute(), "absolute project path required")
         project = project.resolve(strict=True)
         project_dir = project if project.is_dir() else project.parent
+        lib_bom = getattr(a, "bom", None)
+        lib_ev = getattr(a, "library_evidence", None)
+        lib_phase = getattr(a, "library_phase", None)
+        library_result = None
+        bom_file = None
+        lib_ev_file = None
+        if any(v is not None for v in (lib_bom, lib_ev, lib_phase)):
+            require(a.stage == "3", "library verification options only apply to stage 3")
+            require(bool(lib_bom) and bool(lib_ev),
+                    "stage 3 library verification requires --bom and --library-evidence")
+            bom_file = Path(lib_bom).resolve(strict=True)
+            lib_ev_file = Path(lib_ev).resolve(strict=True)
+            library_result = verify_library_evidence(a.project, bom_file, lib_ev_file, lib_phase or "freeze")
         official_cache = resolve_official_cache(getattr(a, "official_dir", None))
         required_subskill = STAGE_REQUIRED_SUBSKILLS.get(a.stage)
         subskill_spec = (inspect_locked_subskill(required_subskill, locks, official_cache)
@@ -491,7 +504,7 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
         stage_warnings = []
         entries = json.loads(raw)["entries"]
         require(isinstance(entries,list), "invalid ledger")
-        inputs = [approvals_path,*evidence]
+        inputs = [approvals_path, *evidence, *([bom_file, lib_ev_file] if library_result else [])]
         current = read_delegation(a.delegation_file,project,inputs) if getattr(a,"delegation_file",None) else None
         historical = (read_delegation(a.historical_delegation_file,project,inputs)
                       if getattr(a,"historical_delegation_file",None) and a.repair_quote else None)
@@ -571,15 +584,228 @@ def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SK
                 if ext_subskill_path is not None:
                     checked = dict(checked, **{"subskill-evidence": {"path": str(ext_subskill_path),
                                                                      "sha256": evidence[ext_subskill_path]}})
+                if library_result is not None:
+                    checked = dict(
+                        checked,
+                        bom={"path": str(bom_file), "sha256": sha256(bom_file.read_bytes()).hexdigest()},
+                        **{"library-evidence": {"path": str(lib_ev_file),
+                                                "sha256": sha256(lib_ev_file.read_bytes()).hexdigest()}},
+                    )
                 return dict(result,ok=True,verified_inputs=checked,stage=a.stage,at=entry["at"],kind=entry.get("kind","start"),
                             targets=entry.get("targets",[]),approver=entry["approver"],
                             **(dict(verified_subskills=verified_subskills) if verified_subskills else {}),
+                            **(dict(library_verification=library_result) if library_result is not None else {}),
                             **(current[3] if entry["approver"]!="user" else {}))
         subskill_err = next((w for w in stage_warnings if "missing_official_subskill" in w), None)
         result["error"] = subskill_err or "no_matching_v2_approval"
     except (KeyError,ValueError,TypeError,OSError) as exc:
         result["error"] = str(exc)
     return result
+
+
+UUID_VALUE = re.compile(r"[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+SHA256_VALUE = re.compile(r"[0-9a-f]{64}")
+
+
+def verify_library_evidence(project_arg, bom_arg, evidence_arg, phase):
+    """Verify stage 3 first-article copy/placement persistence and full BOM library freeze."""
+    require(phase in ("trial", "freeze"), "invalid library phase")
+    raw_project = Path(project_arg)
+    require(raw_project.is_absolute(), "absolute project path required")
+    project = raw_project.resolve(strict=True)
+    require(project.suffix.lower() in PROJECT_TYPES, "unsupported project format")
+    project_dir = project if project.is_dir() else project.parent
+
+    bom_path = Path(bom_arg).resolve(strict=True)
+    evidence_path = Path(evidence_arg).resolve(strict=True)
+    require(bom_path.is_file() and not bom_path.is_relative_to(project_dir), "BOM inside project or not a file")
+    require(evidence_path.is_file() and not evidence_path.is_relative_to(project_dir),
+            "library evidence inside project or not a file")
+    require(not bom_path.samefile(evidence_path), "BOM and library evidence must be distinct files")
+
+    bom = read_json(bom_path)
+    trial = read_json(evidence_path)
+    require(isinstance(bom, dict) and bool(bom), "nonempty BOM keyed by designator required")
+    require(isinstance(trial, dict), "invalid library evidence")
+
+    for designator, spec in bom.items():
+        require(clean_line(designator) and isinstance(spec, dict), f"invalid BOM entry: {designator}")
+        require(clean_line(spec.get("mpn")), f"missing BOM mpn: {designator}")
+        require(clean_line(spec.get("source_device_id")), f"missing BOM source_device_id: {designator}")
+        for key in ("pins", "pads"):
+            items = spec.get(key)
+            require(isinstance(items, list) and items and all(clean_line(n) for n in items)
+                    and len(set(items)) == len(items),
+                    f"invalid BOM {key}: {designator}")
+        mapping = spec.get("pin_to_pads")
+        require(isinstance(mapping, dict) and set(mapping) == set(spec["pins"]),
+                f"invalid BOM pin_to_pads: {designator}")
+        pad_set = set(spec["pads"])
+        for pin_no, mapped_pads in mapping.items():
+            require(isinstance(mapped_pads, list) and mapped_pads
+                    and all(clean_line(p) and p in pad_set for p in mapped_pads)
+                    and len(set(mapped_pads)) == len(mapped_pads),
+                    f"invalid BOM pin_to_pads[{pin_no}]: {designator}")
+
+    def same_project(value):
+        return (clean_line(value) and Path(value).is_absolute()
+                and Path(value).suffix.casefold() == project.suffix.casefold()
+                and Path(value).resolve() == project)
+
+    created = trial.get("created")
+    require(isinstance(created, dict), "missing created record")
+    fmt = created.get("format")
+    require(clean_line(fmt) and not fmt.startswith(".")
+            and fmt.casefold() == project.suffix.lstrip(".").casefold(),
+            "project format mismatch")
+    require(clean_line(created.get("method")) and same_project(created.get("path"))
+            and clean_line(created.get("project_id")),
+            "creation path, method or project_id mismatch")
+
+    active, reopened = trial.get("active"), trial.get("reopened")
+    require(isinstance(active, dict) and isinstance(reopened, dict), "missing active or reopened snapshot")
+    require(active.get("source") not in ("open_return", "create_return", "cached"),
+            "active project must come from live editor query")
+    for label, snapshot in (("active", active), ("reopened", reopened)):
+        require(same_project(snapshot.get("path"))
+                and clean_line(snapshot.get("format")) and snapshot["format"].casefold() == fmt.casefold()
+                and clean_line(snapshot.get("project_id")) and snapshot["project_id"] == created["project_id"],
+                f"{label} project mismatch")
+    require(clean_line(active.get("session")) and clean_line(reopened.get("session"))
+            and active["session"] != reopened["session"]
+            and trial.get("saved") is True and trial.get("closed") is True,
+            "saved, closed and reopened readback in a new session required")
+    require(isinstance(reopened.get("project_sha256"), str)
+            and SHA256_VALUE.fullmatch(reopened["project_sha256"]) is not None,
+            "invalid reopened project_sha256")
+
+    def check_selector(selector):
+        require(isinstance(selector, dict), "missing library selector")
+        kind, value = selector.get("kind"), selector.get("value")
+        require(clean_line(value) and kind in ("id", "uuid", "path", "sentinel"), "invalid library selector")
+        if kind == "sentinel":
+            require(value == "project", "invalid project sentinel")
+            return
+        require(value.casefold() != "project", f"project sentinel cannot be used as {kind}")
+        if kind == "path":
+            lib_path = Path(value)
+            require(lib_path.is_absolute() and lib_path.name.casefold() != "project"
+                    and bool(lib_path.suffix) and lib_path.exists(),
+                    "invalid library path or project sentinel misused as path")
+        elif kind == "uuid":
+            require(UUID_VALUE.fullmatch(value) is not None, "invalid library UUID")
+        else:
+            require(not any(sep in value for sep in ("/", "\\")) and not Path(value).is_absolute()
+                    and not re.match(r"^[A-Za-z]:", value),
+                    "filesystem path cannot be used as library id")
+
+    def check_interface(op):
+        require(isinstance(op, dict) and clean_line(op.get("api")), "missing library API")
+        check_selector(op.get("library"))
+        if "source_library" in op and op["source_library"] is not None:
+            check_selector(op["source_library"])
+
+    copy_op, place_op = trial.get("copy"), trial.get("place")
+    for op in (copy_op, place_op):
+        check_interface(op)
+    if place_op.get("reread_before_retry") is False or (
+        type(place_op.get("attempts", 1)) is int and place_op.get("attempts", 1) > 1
+        and place_op.get("reread_before_retry") is not True
+    ):
+        raise ValueError("temporary invisibility requires instance reread before retry")
+    require(clean_line(copy_op.get("device_id")) and copy_op["device_id"] == place_op.get("device_id"),
+            "placement must use the copied device")
+    require(clean_line(copy_op.get("symbol_id")) and clean_line(copy_op.get("footprint_id"))
+            and clean_line(place_op.get("instance_id")),
+            "missing copied symbol/footprint or placed instance_id")
+
+    def check_part(ref, row):
+        require(isinstance(row, dict), "invalid part record: " + ref)
+        part = bom[ref]
+        require(clean_line(row.get("mpn")) and part["mpn"] == row["mpn"], "BOM part mismatch: " + ref)
+        for key in ("device_id", "symbol_id", "footprint_id"):
+            require(clean_line(row.get(key)), "missing " + key + ": " + ref)
+        for key in ("pins", "pads"):
+            expected, observed = part[key], row.get(key)
+            require(isinstance(observed, list) and observed and all(clean_line(n) for n in observed)
+                    and len(set(observed)) == len(observed) and set(expected) == set(observed),
+                    key + " mismatch: " + ref)
+        expected_map = part["pin_to_pads"]
+        observed_map = row.get("pin_to_pads")
+        require(isinstance(observed_map, dict) and set(observed_map) == set(expected_map),
+                "pin to pad mapping mismatch: " + ref)
+        for pin_no, exp_pads in expected_map.items():
+            obs_pads = observed_map[pin_no]
+            require(isinstance(obs_pads, list) and obs_pads and all(clean_line(p) for p in obs_pads)
+                    and len(set(obs_pads)) == len(obs_pads) and set(obs_pads) == set(exp_pads),
+                    "pin to pad mapping mismatch: " + ref)
+
+    ref = trial.get("ref")
+    require(clean_line(ref) and ref in bom, "trial designator absent from BOM")
+    require(clean_line(copy_op.get("source_device_id")) and copy_op["source_device_id"] == bom[ref]["source_device_id"],
+            "copy source mismatch")
+    instances = reopened.get("instances")
+    require(isinstance(instances, list), "reopened instances list required")
+    seen_instance_ids = set()
+    for item in instances:
+        require(isinstance(item, dict) and clean_line(item.get("ref")) and not item["ref"].endswith("?")
+                and clean_line(item.get("instance_id")),
+                "invalid reopened instance record")
+        require(item["instance_id"] not in seen_instance_ids, "duplicate reopened instance_id")
+        seen_instance_ids.add(item["instance_id"])
+    matches = [item for item in instances if item["ref"] == ref]
+    require(len(matches) == 1, "expected one reopened target instance")
+    instance = matches[0]
+    check_part(ref, instance)
+    require(instance["device_id"] == copy_op["device_id"]
+            and instance["instance_id"] == place_op["instance_id"],
+            "reopened instance mismatch")
+    for key in ("symbol_id", "footprint_id"):
+        require(instance[key] == copy_op[key], "reopened " + key + " mismatch")
+
+    if phase == "freeze":
+        batch = trial.get("batch")
+        require(isinstance(batch, dict), "missing batch freeze evidence")
+        require(same_project(batch.get("path"))
+                and clean_line(batch.get("format")) and batch["format"].casefold() == fmt.casefold()
+                and clean_line(batch.get("project_id")) and batch["project_id"] == created["project_id"],
+                "batch project mismatch")
+        for op_name, verified in (("copy", copy_op), ("place", place_op)):
+            batch_op = batch.get(op_name)
+            check_interface(batch_op)
+            require(all(batch_op[k] == verified[k] for k in ("api", "library")), "batch interface changed")
+        rows = batch.get("parts")
+        require(isinstance(rows, dict) and set(rows) == set(bom), "incomplete BOM freeze")
+        for designator, row in rows.items():
+            check_part(designator, row)
+            require(clean_line(row.get("source_device_id"))
+                    and row["source_device_id"] == bom[designator]["source_device_id"],
+                    "frozen source mismatch: " + designator)
+            if "project_id" in row:
+                require(row["project_id"] == created["project_id"], "frozen part project mismatch: " + designator)
+            if "format" in row:
+                require(clean_line(row["format"]) and row["format"].casefold() == fmt.casefold(),
+                        "frozen part format mismatch: " + designator)
+            for op_name, verified in (("copy", copy_op), ("place", place_op)):
+                if op_name in row and row[op_name] is not None:
+                    check_interface(row[op_name])
+                    require(all(row[op_name][k] == verified[k] for k in ("api", "library")),
+                            "frozen part interface changed: " + designator)
+        require(all(rows[ref][k] == instance[k] for k in ("device_id", "symbol_id", "footprint_id")),
+                "frozen first article changed")
+        require(isinstance(batch.get("project_sha256"), str)
+                and SHA256_VALUE.fullmatch(batch["project_sha256"]) is not None,
+                "invalid batch project_sha256")
+    latest = trial["batch"] if phase == "freeze" else reopened
+    live_sha = project_hash(project)
+    require(latest["project_sha256"] == live_sha, "saved project digest mismatch")
+    return {"ok": True, "phase": phase, "project": str(project), "format": fmt,
+            "project_sha256": live_sha, "ref": ref,
+            "frozen_refs": sorted(bom) if phase == "freeze" else []}
+
+
+def library_trial(a):
+    return verify_library_evidence(a.project, a.bom, a.evidence, a.phase)
 
 
 def gerber_graphics(data):
@@ -2911,8 +3137,9 @@ def main():
     parser = JsonParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, handler, required, optional in (
-        ("check-approval",approval,"project stage input-file","input-tag repair-quote enet-file approvals routing-plan placement-baseline delegation-file historical-delegation-file subskill-evidence official-dir"),
+        ("check-approval",approval,"project stage input-file","input-tag repair-quote enet-file approvals routing-plan placement-baseline delegation-file historical-delegation-file subskill-evidence official-dir bom library-evidence library-phase"),
         ("slice-pdf",slice_pdf,"pdf out-dir vendor mpn package","pages"),
+        ("check-library",library_trial,"project bom evidence phase","out-report"),
         ("check-schematic",schematic,"schematic","netlist expected-netlist subskill-evidence official-dir allow-single-pin-prefix out-report"),
         ("check-netlist",netlist,"netlist","allow-single-pin-prefix allow-bridged-pair reference-netlist reference-net-map allow-reference-diff"),
         ("check-placement",placement,"current","locked-baseline ratsnest-eval"),
@@ -2922,9 +3149,12 @@ def main():
         sub = commands.add_parser(name,allow_abbrev=False)
         sub.set_defaults(handler=handler)
         for key in required.split():
-            sub.add_argument("--"+key,required=True, choices=list(STEPS) if key=="stage" else None)
+            choices = list(STEPS) if key == "stage" else ("trial", "freeze") if key == "phase" else None
+            sub.add_argument("--"+key,required=True, choices=choices)
         for key in optional.split():
-            sub.add_argument("--"+key,choices=sorted(HASH_TAGS) if key=="input-tag" else None)
+            opt_choices = (sorted(HASH_TAGS) if key == "input-tag"
+                           else ("trial", "freeze") if key == "library-phase" else None)
+            sub.add_argument("--"+key,choices=opt_choices)
         if name=="check-copper":
             sub.add_argument("--pre-autoroute",action="store_true")
         if name=="check-fab":

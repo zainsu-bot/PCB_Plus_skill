@@ -64,7 +64,7 @@ check-netlist 仅收含 components 或 parts 的 JSON 网表；跨网双端电�
 
 | 证据 | 能支持的结论 |
 |---|---|
-| 工程实例重载读回 Device 与 symbol/footprint UUID、脚号及几何 | 当前放置使用派生工程库件；确认后才能晋升个人库 |
+| 工程实例保存关闭重开读回（check-library trial/freeze 或 check-approval --stage 3 联合核验） | 活动工程已切换，当前放置与整份 BOM 冻结均指向落盘工程库件且引脚↔焊盘一致；确认后才能晋升个人库 |
 | 重载后 export_schematic_evidence.js + check-schematic 通过 | 已执行锁定版 easyeda-enhanced-schematic-skill，10 单位扇出、符号类型、局部直连、防撞及网表一致 |
 | 本地原厂手册版本、页码、逐脚核对与三方对照单 | 器件及关键无源外围有独立依据 |
 | 三个不共线具名特征及手性、四向线束比较 | 刚体结构/镜像封装方向正确，成组接口顺接 |

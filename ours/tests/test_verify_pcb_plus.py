@@ -308,6 +308,319 @@ class Checks(unittest.TestCase):
         (project/"a").rename(project/"c")
         check("project-sha256:"+directory_hash,project,False)
 
+    def test_stage3_first_article_and_freeze(self):
+        import copy
+        locks = verify.parse_lock((ROOT / "ours/official.lock").read_bytes())
+        work = self.root / "work"
+        work.mkdir()
+        proj_eprj2 = work / "buck_module.eprj2"
+        old_proj = work / "legacy_active.eprj2"
+        proj_eprj2.write_bytes(b"initial-eprj2")
+        old_proj.write_bytes(b"stale-eprj2")
+        spec_file = self.data("handoff_spec.json", {"rail": "3V3"})
+        spec_sha = hashlib.sha256(spec_file.read_bytes()).hexdigest()
+
+        # 1. Ordinary Stage 3 start via check-approval still succeeds without trial/freeze evidence.
+        def ledger_for(proj_path, stage="3", quote="确认接棒输入与工艺偏好，可以开始：库冻结"):
+            p_sha = verify.project_hash(proj_path)
+            entry = dict(
+                workflow="7step-v2",
+                stage=stage,
+                approver="user",
+                project=str(proj_path),
+                input=f"project-sha256:{p_sha};sha256:{spec_sha}",
+                quote=quote,
+                at="2026-12-17T01:00:00Z",
+                official={"easyeda-api-skill": locks["easyeda-api-skill"]},
+            )
+            return self.data("stage3_ledger.json", {"entries": [entry]})
+
+        ordinary = self.cli(
+            "check-approval",
+            True,
+            stage="3",
+            project=proj_eprj2,
+            input_file=spec_file,
+            input_tag="sha256",
+            approvals=ledger_for(proj_eprj2),
+        )
+        self.assertEqual(ordinary["stage"], "3")
+        self.assertNotIn("library_verification", ordinary)
+
+        bom = {
+            "U1": {
+                "mpn": "TPS62177DQCR",
+                "source_device_id": "0819f05c4eef4c71ace90d822a990e87:dev_tps62177",
+                "pins": ["1", "2", "3", "9"],
+                "pads": ["1", "2", "3", "9", "MP1"],
+                "pin_to_pads": {"1": ["1"], "2": ["2"], "3": ["3"], "9": ["9"]},
+            },
+            "R1": {
+                "mpn": "RC0603FR-0710KL",
+                "source_device_id": "0819f05c4eef4c71ace90d822a990e87:dev_r10k",
+                "pins": ["1", "2"],
+                "pads": ["1", "2"],
+                "pin_to_pads": {"1": ["1"], "2": ["2"]},
+            },
+            "C1": {
+                "mpn": "CL10A106KP8NNNC",
+                "source_device_id": "0819f05c4eef4c71ace90d822a990e87:dev_c10u",
+                "pins": ["1", "2"],
+                "pads": ["1", "2"],
+                "pin_to_pads": {"1": ["1"], "2": ["2"]},
+            },
+        }
+        bom_path = self.data("bom.json", bom)
+
+        proj_eprj2.write_bytes(b"trial-saved-eprj2")
+        trial_sha = verify.project_hash(proj_eprj2)
+        u1_instance = {
+            "ref": "U1",
+            "instance_id": "inst_u1_1",
+            "mpn": "TPS62177DQCR",
+            "device_id": "proj_dev_u1",
+            "symbol_id": "proj_sym_u1",
+            "footprint_id": "proj_fp_u1",
+            "pins": ["9", "3", "2", "1"],
+            "pads": ["1", "2", "3", "9", "MP1"],
+            "pin_to_pads": {"1": ["1"], "2": ["2"], "3": ["3"], "9": ["9"]},
+        }
+        base_evidence = {
+            "created": {
+                "method": "dmt_Project.createProject",
+                "path": str(proj_eprj2),
+                "format": "eprj2",
+                "project_id": "proj_uuid_1001",
+            },
+            "active": {
+                "path": str(proj_eprj2),
+                "format": "eprj2",
+                "project_id": "proj_uuid_1001",
+                "session": "sess_write_1",
+            },
+            "ref": "U1",
+            "copy": {
+                "api": "lib_Device.copy",
+                "source_library": {"kind": "uuid", "value": "0819f05c4eef4c71ace90d822a990e87"},
+                "library": {"kind": "sentinel", "value": "project"},
+                "source_device_id": bom["U1"]["source_device_id"],
+                "device_id": "proj_dev_u1",
+                "symbol_id": "proj_sym_u1",
+                "footprint_id": "proj_fp_u1",
+            },
+            "place": {
+                "api": "sch_SourcePrimitiveComponent.add",
+                "library": {"kind": "uuid", "value": "550e8400-e29b-41d4-a716-446655440000"},
+                "device_id": "proj_dev_u1",
+                "instance_id": "inst_u1_1",
+            },
+            "saved": True,
+            "closed": True,
+            "reopened": {
+                "path": str(proj_eprj2),
+                "format": "eprj2",
+                "project_id": "proj_uuid_1001",
+                "session": "sess_reopen_2",
+                "project_sha256": trial_sha,
+                "instances": [u1_instance],
+            },
+        }
+
+        ev_trial_path = self.data("trial_ok.json", base_evidence)
+        trial_res = self.cli("check-library", True, project=proj_eprj2, bom=bom_path,
+                             evidence=ev_trial_path, phase="trial")
+        self.assertEqual((trial_res["phase"], trial_res["ref"], trial_res["frozen_refs"]), ("trial", "U1", []))
+        joint_trial = self.cli(
+            "check-approval",
+            True,
+            stage="3",
+            project=proj_eprj2,
+            input_file=spec_file,
+            input_tag="sha256",
+            approvals=ledger_for(proj_eprj2),
+            library_phase="trial",
+            bom=bom_path,
+            library_evidence=ev_trial_path,
+        )
+        self.assertEqual(joint_trial["library_verification"]["phase"], "trial")
+
+        # 2. Full BOM freeze after batch copy under the exact same project, format, and interfaces.
+        proj_eprj2.write_bytes(b"frozen-all-bom-eprj2")
+        freeze_sha = verify.project_hash(proj_eprj2)
+        frozen_parts = {
+            "U1": {
+                "mpn": bom["U1"]["mpn"],
+                "source_device_id": bom["U1"]["source_device_id"],
+                "device_id": "proj_dev_u1",
+                "symbol_id": "proj_sym_u1",
+                "footprint_id": "proj_fp_u1",
+                "pins": bom["U1"]["pins"],
+                "pads": bom["U1"]["pads"],
+                "pin_to_pads": bom["U1"]["pin_to_pads"],
+            },
+            "R1": {
+                "mpn": bom["R1"]["mpn"],
+                "source_device_id": bom["R1"]["source_device_id"],
+                "device_id": "proj_dev_r1",
+                "symbol_id": "proj_sym_r1",
+                "footprint_id": "proj_fp_r1",
+                "pins": bom["R1"]["pins"],
+                "pads": bom["R1"]["pads"],
+                "pin_to_pads": bom["R1"]["pin_to_pads"],
+            },
+            "C1": {
+                "mpn": bom["C1"]["mpn"],
+                "source_device_id": bom["C1"]["source_device_id"],
+                "device_id": "proj_dev_c1",
+                "symbol_id": "proj_sym_c1",
+                "footprint_id": "proj_fp_c1",
+                "pins": bom["C1"]["pins"],
+                "pads": bom["C1"]["pads"],
+                "pin_to_pads": bom["C1"]["pin_to_pads"],
+            },
+        }
+        freeze_evidence = copy.deepcopy(base_evidence)
+        freeze_evidence["batch"] = {
+            "path": str(proj_eprj2),
+            "format": "eprj2",
+            "project_id": "proj_uuid_1001",
+            "project_sha256": freeze_sha,
+            "copy": {"api": "lib_Device.copy", "library": {"kind": "sentinel", "value": "project"}},
+            "place": {
+                "api": "sch_SourcePrimitiveComponent.add",
+                "library": {"kind": "uuid", "value": "550e8400-e29b-41d4-a716-446655440000"},
+            },
+            "parts": frozen_parts,
+        }
+        ev_freeze_path = self.data("freeze_ok.json", freeze_evidence)
+        freeze_report = self.root / "library_freeze_report.json"
+        freeze_res = self.cli("check-library", True, project=proj_eprj2, bom=bom_path,
+                              evidence=ev_freeze_path, phase="freeze", out_report=freeze_report)
+        self.assertEqual(freeze_res["frozen_refs"], ["C1", "R1", "U1"])
+        self.assertTrue(json.loads(freeze_report.read_bytes())["ok"])
+        freeze_ledger = ledger_for(proj_eprj2)
+        joint_freeze = self.cli(
+            "check-approval",
+            True,
+            stage="3",
+            project=proj_eprj2,
+            input_file=spec_file,
+            input_tag="sha256",
+            approvals=freeze_ledger,
+            library_phase="freeze",
+            bom=bom_path,
+            library_evidence=ev_freeze_path,
+        )
+        self.assertEqual(joint_freeze["library_verification"]["frozen_refs"], ["C1", "R1", "U1"])
+        self.cli("check-approval", False, stage="6", project=proj_eprj2, input_file=spec_file,
+                 approvals=ledger_for(proj_eprj2, stage="6", quote="可以开始：板框机械"),
+                 library_phase="freeze", bom=bom_path, library_evidence=ev_freeze_path)
+        self.cli("check-approval", False, stage="3", project=proj_eprj2, input_file=spec_file,
+                 input_tag="sha256", approvals=freeze_ledger, library_phase="freeze", bom=bom_path)
+
+        # Helper asserting a failure blocks BOTH trial and freeze (including check-approval freeze gate).
+        idx = 0
+        def assert_blocks_freeze(mutator, *, trial_also_fails=True):
+            nonlocal idx
+            idx += 1
+            bad = copy.deepcopy(freeze_evidence)
+            mutator(bad)
+            bad_path = self.data(f"bad_{idx}.json", bad)
+            if trial_also_fails:
+                proj_eprj2.write_bytes(b"trial-saved-eprj2")
+                self.cli("check-library", False, project=proj_eprj2, bom=bom_path,
+                         evidence=bad_path, phase="trial")
+            proj_eprj2.write_bytes(b"frozen-all-bom-eprj2")
+            self.cli("check-library", False, project=proj_eprj2, bom=bom_path,
+                     evidence=bad_path, phase="freeze")
+            self.cli("check-approval", False, stage="3", project=proj_eprj2, input_file=spec_file,
+                     input_tag="sha256", approvals=freeze_ledger,
+                     library_phase="freeze", bom=bom_path, library_evidence=bad_path)
+
+        # 3. Stale active project (not switched / open_return shortcut) -> blocks trial & freeze.
+        assert_blocks_freeze(lambda d: d["active"].update(path=str(old_proj)))
+        assert_blocks_freeze(lambda d: d["active"].update(project_id="stale_proj_id"))
+        assert_blocks_freeze(lambda d: d["active"].update(source="open_return"))
+        assert_blocks_freeze(lambda d: d["reopened"].update(path=str(old_proj)))
+
+        # 4. Session-only existence (not saved/closed, same session, or 0 instances on reopen) -> blocks trial & freeze.
+        assert_blocks_freeze(lambda d: d.update(saved=False))
+        assert_blocks_freeze(lambda d: d.update(closed=False))
+        assert_blocks_freeze(lambda d: d["reopened"].update(session=d["active"]["session"]))
+        assert_blocks_freeze(lambda d: d["reopened"].update(instances=[]))
+
+        # 5. Duplicate instances / blind retry without re-read -> blocks trial & freeze.
+        assert_blocks_freeze(lambda d: d["reopened"].update(
+            instances=[u1_instance, dict(u1_instance, instance_id="inst_u1_dup")]
+        ))
+        assert_blocks_freeze(lambda d: d["reopened"].update(
+            instances=[u1_instance, dict(u1_instance, ref="U?", instance_id="inst_unassigned")]
+        ))
+        assert_blocks_freeze(lambda d: d["place"].update(attempts=2))
+        assert_blocks_freeze(lambda d: d["place"].update(reread_before_retry=False))
+
+        # 6. Library selector misuse (project sentinel treated as path / uuid / id) -> blocks trial & freeze.
+        assert_blocks_freeze(lambda d: d["copy"].update(library={"kind": "path", "value": "project"}))
+        assert_blocks_freeze(lambda d: d["copy"].update(library={"kind": "path", "value": str(self.root / "project")}))
+        assert_blocks_freeze(lambda d: d["place"].update(library={"kind": "uuid", "value": "project"}))
+        assert_blocks_freeze(lambda d: d["place"].update(library={"kind": "id", "value": "project"}))
+        assert_blocks_freeze(lambda d: d["place"].update(library={"kind": "uuid", "value": "not-a-valid-uuid"}))
+        assert_blocks_freeze(lambda d: d["place"].update(library={"kind": "id", "value": str(proj_eprj2)}))
+
+        # 7. Broken symbol/footprint association or pin-to-pad mapping -> blocks trial & freeze.
+        assert_blocks_freeze(lambda d: d["reopened"]["instances"][0].update(symbol_id="wrong_sym"))
+        assert_blocks_freeze(lambda d: d["reopened"]["instances"][0].update(footprint_id="wrong_fp"))
+        assert_blocks_freeze(lambda d: d["reopened"]["instances"][0].update(pins=["1", "2", "3"]))
+        assert_blocks_freeze(lambda d: d["reopened"]["instances"][0].update(
+            pin_to_pads={"1": ["1"], "2": ["2"], "3": ["3"], "9": ["1"]}
+        ))
+
+        # 8. Switching project / format / interface in batch without re-verification or partial BOM -> blocks freeze.
+        assert_blocks_freeze(lambda d: d["batch"].update(format="eprj3"), trial_also_fails=False)
+        assert_blocks_freeze(lambda d: d["batch"].update(project_id="other_proj"), trial_also_fails=False)
+        assert_blocks_freeze(lambda d: d["batch"]["place"].update(api="sch_PrimitiveComponent.create"),
+                             trial_also_fails=False)
+        assert_blocks_freeze(lambda d: d["batch"]["copy"].update(
+            library={"kind": "uuid", "value": "550e8400-e29b-41d4-a716-446655440000"}
+        ), trial_also_fails=False)
+        assert_blocks_freeze(lambda d: d["batch"]["parts"]["R1"].update(
+            place={"api": "sch_PrimitiveComponent.create", "library": d["place"]["library"]}
+        ), trial_also_fails=False)
+        assert_blocks_freeze(lambda d: d["batch"]["parts"].pop("C1"), trial_also_fails=False)
+        assert_blocks_freeze(lambda d: d["batch"]["parts"]["U1"].update(device_id="mutated_dev"),
+                             trial_also_fails=False)
+
+        # Evidence or BOM inside project directory is rejected.
+        inside_ev = work / "inside_evidence.json"
+        inside_ev.write_text(json.dumps(freeze_evidence), encoding="utf8")
+        self.cli("check-library", False, project=proj_eprj2, bom=bom_path, evidence=inside_ev, phase="freeze")
+        inside_ev.unlink()
+
+        # 9. Format neutrality: folder-based .eprj3 project with path + id selectors and valid reread retry also passes.
+        eprj3_root = self.root / "v3work" / "power_stage.eprj3"
+        eprj3_root.mkdir(parents=True)
+        (eprj3_root / "project.json").write_bytes(b'{"v":3}')
+        eprj3_trial_sha = verify.project_hash(eprj3_root)
+        eprj3_ev = copy.deepcopy(freeze_evidence)
+        for section in ("created", "active", "reopened", "batch"):
+            eprj3_ev[section]["path"] = str(eprj3_root)
+            eprj3_ev[section]["format"] = "eprj3"
+            eprj3_ev[section]["project_id"] = "proj_v3_2002"
+        eprj3_ev["copy"]["library"] = {"kind": "path", "value": str(eprj3_root)}
+        eprj3_ev["place"]["library"] = {"kind": "id", "value": "embedded_v3_lib"}
+        eprj3_ev["place"]["attempts"] = 2
+        eprj3_ev["place"]["reread_before_retry"] = True
+        eprj3_ev["batch"]["copy"]["library"] = {"kind": "path", "value": str(eprj3_root)}
+        eprj3_ev["batch"]["place"]["library"] = {"kind": "id", "value": "embedded_v3_lib"}
+        eprj3_ev["reopened"]["project_sha256"] = eprj3_trial_sha
+        ev_v3_trial = self.data("v3_trial.json", eprj3_ev)
+        self.cli("check-library", True, project=eprj3_root, bom=bom_path, evidence=ev_v3_trial, phase="trial")
+        (eprj3_root / "devices.json").write_bytes(b'{"frozen":3}')
+        eprj3_ev["batch"]["project_sha256"] = verify.project_hash(eprj3_root)
+        ev_v3_freeze = self.data("v3_freeze.json", eprj3_ev)
+        v3_res = self.cli("check-library", True, project=eprj3_root, bom=bom_path, evidence=ev_v3_freeze, phase="freeze")
+        self.assertEqual((v3_res["format"], v3_res["frozen_refs"]), ("eprj3", ["C1", "R1", "U1"]))
+
     def test_approval_cli_sources(self):
         src=self.data("snapshot",{})
         base=[sys.executable,"-B",str(SCRIPT),"check-approval","--project",str(self.root/"a.eprj3"),"--stage","3"]

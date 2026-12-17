@@ -17,6 +17,25 @@
 
 开工句：`可以开始：库冻结`。
 
+### 首件试放与批量冻结
+
+普通开工仍按既有入口 `check-approval --stage 3` 取得批准（无需首件证据即可进入第 3 步）。不硬性指定单一工程格式（按宿主与实际需求选用 `.eprj2`、`.eprj3`、`.epro2` 等受支持格式），记录实际创建方式、落盘绝对路径、格式与工程 ID。写库前先向编辑器实时查询活动工程，核对路径、格式与工程 ID 确已切换；打开或创建命令的返回值不能代替活动工程读回。
+
+批量操作前，从本次真实 BOM 选一颗器件与位号做首件试走：先复制库器件到工程库，再用复制所得器件 ID 试放一次。分别记录复制与放置 API 名称及其库选择器 `library`（`kind/value`），严格区分 `id`（非路径库标识）、`uuid`（32 位十六进制或标准 `8-4-4-4-12` UUID）、`path`（已存在带扩展名的绝对路径）与 `sentinel`（仅限明确支持 `'project'` 哨兵的接口填 `"project"`，严禁将 `"project"` 机械传入或拼接成文件系统路径）。
+放置后界面若暂时不可见（如源数据接口异步生效），须先重读活动页实例枚举核对位号与实例 ID（重试须记录 `reread_before_retry: true`），避免盲目重放造成重复实例。
+
+保存并完整关闭工程，从同一路径在新会话重开，枚举全部器件实例（严禁事前按位号或实例 ID 去重）。核对目标位号恰有 1 个实例，且实例 ID、器件/符号/封装关联 ID、料号、引脚列表、焊盘列表及引脚↔焊盘映射与 BOM 完全一致。
+运行 `check-library --phase trial --project <实际路径> --bom bom.json --evidence evidence.json`（或通过 `check-approval --stage 3 ... --library-phase trial --bom bom.json --library-evidence evidence.json` 联合校验）。首件在同一工程、格式及复制/放置接口下通过一次后方可批量处理其余器件；工程、格式或任一接口/库选择器切换均须重新执行首件验证。
+
+收尾冻结前将整份 BOM 逐位号的工程库读回写入 `batch`，运行 `--phase freeze`（`check-library --phase freeze ...` 或 `check-approval --stage 3 ... --library-phase freeze ...`）。首件未过、活动工程未切换、仅会话存在、重复实例、接口切换或 BOM 缺项时，工具返回非零退出码并阻止库冻结，不得提交“请确认库冻结清单”。
+
+`bom.json` 与 `evidence.json` 必须放在工程目录之外且彼此独立。BOM 按位号索引，每项含 `mpn/source_device_id/pins/pads/pin_to_pads`（引脚号与焊盘号为非空唯一字符串列表，映射覆盖全部引脚且每脚至少映射一个有效焊盘）。证据字段如下：
+
+- `created` 记录 `method/path/format/project_id`（`format` 取实际扩展名、省略前导点）。`active` 与 `reopened` 分别记录实时查询的 `path/format/project_id/session`（两会话 ID 必须不同），顶层 `saved: true`、`closed: true` 记录保存与关工程动作，`ref` 为首件位号。
+- `copy` 与 `place` 各含 `api/library/device_id`（`library` 含 `kind/value`，`copy` 可选附 `source_library`）。`copy` 另含 `source_device_id/symbol_id/footprint_id`；`place` 另含 `instance_id`（若曾重试须含 `attempts` 与 `reread_before_retry: true`）。
+- `reopened` 含 `project_sha256` 与完整枚举数组 `instances`，每项含 `ref/instance_id/mpn/device_id/symbol_id/footprint_id/pins/pads/pin_to_pads`。
+- `batch`（`freeze` 必填）含 `path/format/project_id/project_sha256`、实际批量使用的 `copy/place`（`api/library` 须与首件一致）及覆盖整份 BOM 全部位号的 `parts`（每项含 `mpn/source_device_id/device_id/symbol_id/footprint_id/pins/pads/pin_to_pads`）。工程摘要按 `check-approval` 同一 `project_hash` 算法计算。
+
 按五级搜库顺序查整件再拆搜符号与封装。写前先查 `.pcb-plus-official/easyeda-api-skill/SKILL.md` 与 `.pcb-plus-official/extension-dev-skill/SKILL.md`（`scripts/eda-api.js` / `recipes/`），通过已批准的单一通道写工程库（`eext-run-api-gateway` Bridge `/execute`，或 `easyeda-cli-skill` + `easyeda-client-cli` 无头 `invoke` 调 `LIB_*`）。
 解析或校验 `esym/efoo` 记录须对照 `.pcb-plus-official/easyeda-format-skill/SKILL.md` 的 `validate.js`。
 按[SDK 已知硬坑](sdk-pitfalls.md)关闭重开并核实库件落盘；对本地 `.eprj3` 配合 `.pcb-plus-official/easyeda-eprj3-skill/SKILL.md` 使用 `add-symbol.js` / `add-footprint.js` 等非白名单脚本，须负责人单独点名，事前展示脚本全文与影响范围并获确认。第 3 步改库或读回核验出错时，保留当前库件，停止写入并询问用户。确认前只写工程库；不能直写就上报限制。严禁绕过官方 SDK 手改 `.epcb2/.esch2` 原始记录行。
