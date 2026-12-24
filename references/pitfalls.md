@@ -13,3 +13,6 @@
 11. 单文件 `.eprj2` 的活动工程 UUID 由打开时的路径字符串计算，正反斜杠混用会改变活动 UUID；创建、重开与冻结必须逐字符复用同一路径字符串。`LIB_Device.get` 在部分工程格式下不可用，改用 `Device.search` 配合写入时同一库选择器读回。
 12. `.eprj2` 内传工程 UUID 调 `Device.copy` 写顶层 `devices` 表，传哨兵 `'project'` 调 `Device.create` 写文档快照，两套视图互不自动同步。几何读回必须绑定写入时的同一 `library` 选择器；半离线 `Device.copy` 挂起或派生改库需切 `Symbol/Footprint + Device.create` 时，在 `additional_trials` 补做该通道首件重开核验。
 13. `lceda-pro invoke` 报 `REQUEST_TIMEOUT`（exit 3）只断开 CLI 等待，后台可能已异步落盘；重连后必须先只读盘点已落盘器件并按差集续做（记录 `inventory_before_retry: true`），严禁整批重跑。首件试放须直接用正式 BOM 位号，任何临时非 BOM 实例（如 `R_TEST`）会阻断库冻结。
+14. 从零新建工程一律用 `.eprj3` 以彻底规避 `.eprj2` 双库视图割裂。接手旧 `.eprj2` 时，先调 `Device.copy` 写工程 UUID 再调 `sch_SourcePrimitiveComponent.add` 传工程 UUID 会因双视图隔离报 `DEVICE_NOT_FOUND`；直接向 `sch_SourcePrimitiveComponent.add` 传系统库 `libraryUuid` 可自动拷入 `'project'` 快照库并持久化。
+15. 在 PCB 画布调 `pcb_PrimitivePad.delete` 删除封装自带焊盘（如传感器禁放铜的中心散热盘）只改临时状态，关工程重开或同步网表后会复活。必须在第 3 步用官方 SDK 建立去焊盘的派生符号与封装并重开核验后再放置，严禁事后解压 `.epro2` 裸删 `.epru` 记录行。
+16. `sch_PrimitiveAttribute.createNetLabel` 生成的是属性图元（`Name`/`NET`/`_NETLABEL_`，默认水平 `rotation=0`）而非 `PrimitiveComponent`。`createNetFlag` 的 `Power` 旗 `0°` 朝上、`Ground` 旗 `0°` 朝下，扇出外向角为 `outward` 时应传 `Power: (outward - 90) % 360`、`Ground: (outward + 90) % 360`。

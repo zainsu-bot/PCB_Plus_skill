@@ -15,11 +15,11 @@ import tempfile
 import unittest
 from zipfile import ZipFile
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "ours/scripts"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
 from sync_official import official_dir
 OFFICIAL = official_dir()
-SCRIPT = ROOT / "ours/scripts/verify_pcb_plus.py"
+SCRIPT = ROOT / "scripts/verify_pcb_plus.py"
 
 
 module_spec=importlib.util.spec_from_file_location("verify_pcb_plus",SCRIPT)
@@ -48,304 +48,62 @@ class Checks(unittest.TestCase):
         self.assertEqual((run.returncode,result["ok"]),(0 if ok else 1,ok),result)
         return result
 
-    def test_approval(self):
-        lock = self.root/"lock"
-        lock.write_text("api "+"a"*40)
-        source = self.data("snapshot", {"version": 2})
-        digest = hashlib.sha256(source.read_bytes()).hexdigest()
-        project = self.root/"work"/"a.eprj3"
-        project.parent.mkdir()
-        project.write_bytes(b"board")
-        live = hashlib.sha256(project.read_bytes()).hexdigest()
-        args = Namespace(enet_file=None,project=str(project),stage="3",input_file=source,input_tag=None,repair_quote=None)
-        start = dict(stage="3",quote="可以开始：库冻结",project=str(project),
-                     input="project-sha256:"+live+"; enet-sha256:"+digest,
-                     at="2026-11-27T00:00:00Z",official={"api":"a"*40},approver="user",workflow="7step-v2")
-        def check(rows,ok):
-            res=verify.approval(args,approvals_path=self.data("ledger",{"entries":rows}),lock_path=lock)
-            self.assertEqual(res["ok"],ok,res)
-            self.assertEqual(res["computed_input"],"sha256:"+digest)
-            return res
-        check([{k:v for k,v in start.items() if k!="workflow"}],False)
-        check([dict(start,workflow="old")],False)
-        check([dict(start,official={"api":"b"*40})],False)
-        if os.name=="nt":
-            args.project=str(project).swapcase()
-        check([start],True)
-        check([dict(start,quote="(Recommended) 确认接棒输入与工艺偏好，"+start["quote"])],True)
-        for text in ("暂不"+start["quote"], start["quote"]+"，可以开始：布线", start["quote"]+"\n",start["quote"]+"\r附言"):
-            check([dict(start,quote=text)],False)
-        for stage,quote,ok in (
-            ("3","确认接棒输入与工艺偏好，可以开始：库冻结",True),
-            ("4","确认库冻结清单，可以开始：原理图绘制",True),
-            ("5","确认第 4 步自检通过，可以开始：原理图审查",True),
-            ("6","可以开始：板框机械",True),
-            ("6","(Recommended) 确认层叠与制板工艺方案，可以开始：板框机械",True),
-            ("7","确认板框机械与层叠基线，可以开始：摆件",True),
-            ("8","确认布线规划单，可以开始：布线",True),
-            ("8","1. (Recommended) 确认四段式布线规划单，可以开始：布线",True),
-            ("9","确认当前 PCB，可以开始：投板资料",True),
-            ("8","暂缓，可以开始：布线",False),
-            ("8","确认收到布线规划单，可以开始：布线",False),
-            ("8","稍后决定，可以开始：布线",False),
-            ("8","确认布线规划单待议，可以开始：布线",False),
-            ("8","不是现在，可以开始：布线",False),
-            ("8","不 要，可以开始：布线",False),
-            ("8","确认\u200b布线规划单，可以开始：布线",False),
-            ("8","确认布线规划单，可以开始：布线\u2028附加内容",False),
-            ("8","确认布线规划单，可以开始：布线，并授权改原理图和写铜",False),
-            ("8","可以开始：布线",False),
-            ("8","可以开始：布线（确认布线规划单）",False),
-            ("8","确认布线规划单，可以开始：布线（改库）",False),
-            ("8","确认暂缓布线规划，可以开始：布线",False),
-        ):
-            with self.subTest(stage=stage,quote=quote):
-                row=dict(start,stage=stage,quote=quote)
-                locks_for_row=dict(start["official"])
-                if stage in ("4","5"):
-                    req_sub=verify.STAGE_REQUIRED_SUBSKILLS[stage]
-                    with self.assertRaisesRegex(ValueError,f"stage_{stage}_missing_official_subskill"):
-                        verify.validate_entry(row,dict(locks_for_row,**{req_sub:"c"*40}))
-                    locks_for_row[req_sub]="c"*40
-                    row["official"]=dict(locks_for_row)
-                if stage=="8":
-                    row["input"]+=";routing-plan-sha256:"+"a"*64
-                if ok:
-                    verify.validate_entry(row,locks_for_row)
-                else:
-                    with self.assertRaisesRegex(ValueError,"invalid start quote"):
-                        verify.validate_entry(row,locks_for_row)
-        args.stage="3"
-        args.input_tag="project-sha256"
-        check([start],False)
-        args.input_tag=None
-        repair=dict(start,kind="repair",quote="确认局部返修 [U1]：修复符号",targets=["U1"],at="2026-11-27T01:00:00Z")
-        check([repair],False)
-        for text in ("确认收到 U1","稍后决定","再议 U1","观望","暂缓修复 U1","不要修复 U1","修复\u200bU1","修复\u2029U1"," 修复 U1","请修复 U1，可以开始：布线","请修复\nU1"):
-            args.repair_quote=text
-            check([start,dict(repair,quote=text)],False)
-        args.repair_quote=repair["quote"]
-        check([repair],False)
-        check([start,dict(repair,targets=[])],False)
-        check([start,dict(repair,at=start["at"])],False)
-        check([start,dict(repair,kind="start")],False)
-        check([dict(start,project=str(project.parent/"b.eprj3")),repair],False)
-        res=check([None,start,dict(start,at="invalid"),repair],True)
-        self.assertEqual(len(res["warnings"]),2)
-        self.assertEqual(res["targets"],["U1"])
-        args.repair_quote=start["quote"]
-        check([start,dict(repair,quote=start["quote"])],False)
-        args.repair_quote=None
-        source.write_bytes(b"changed")
-        digest=hashlib.sha256(source.read_bytes()).hexdigest()
-        check([start],False)
+    def test_check_official_presence(self):
+        # All 10 required official sub-skills exist in the workspace cache (no version/commit lock).
+        full = self.cli("check-official", True)
+        self.assertEqual(set(full["skills"]), set(verify.OFFICIAL_SUBSKILL_ENTRIES))
+        self.assertEqual(full["missing"], [])
+        fmt = full["skills"]["easyeda-format-skill"]
+        self.assertEqual(fmt["entry"], "skill_zh-cn/SKILL.md")
+        for script in ("validate.js", "validate-source.js"):
+            self.assertTrue(Path(fmt["path"]).with_name(script).is_file())
 
-    def test_repair_external_spec_binding(self):
-        project = self.data("board.eprj2", {"revision":0})
-        extra = self.data("spec.json", {"width":5})
-        def digest(path):
-            return hashlib.sha256(path.read_bytes()).hexdigest()
-        def inputs():
-            return "project-sha256:"+digest(project)+";sha256:"+digest(extra)
-        start = dict(stage="6",approver="user",workflow="7step-v2",at="2026-01-01T00:00:00Z",
-                     project=str(project),quote="可以开始：板框机械",input=inputs(),
-                     official=verify.parse_lock((ROOT/"ours/official.lock").read_bytes()))
-        def check(rows,ok,source,**options):
-            return self.cli("check-approval",ok,stage="6",project=project,input_file=source,
-                            approvals=self.data("ledger.json",{"entries":rows}),**options)
-        check([start],True,extra,input_tag="sha256")
-        both_project = "project-sha256:"+digest(project)+";sha256:"+digest(project)
-        check([dict(start,input=both_project)],False,project,input_tag="sha256")
-        self.data("board.eprj2", {"revision":1})
-        repair = dict(start,kind="repair",at="2026-01-02T00:00:00Z",targets=["outline"],
-                      quote="确认局部返修 [outline]：调整板框圆角",input=inputs())
-        options = dict(repair_quote=repair["quote"])
-        result = check([start,repair],True,extra,input_tag="sha256",**options)
-        self.assertEqual(result["kind"],"repair")
-        dropped = dict(repair,input="project-sha256:"+digest(project))
-        check([start,dropped],False,project,**options)
-        swapped = dict(repair,input="sha256:"+digest(project))
-        check([start,swapped],False,project,**options)
-        self.data("spec.json", {"width":6})
-        check([start,dict(repair,input=inputs())],False,extra,input_tag="sha256",**options)
+        stage4 = self.cli("check-official", True, stage="4")
+        self.assertIn("easyeda-enhanced-schematic-skill", stage4["skills"])
+        stage5 = self.cli("check-official", True, stage="5")
+        self.assertIn("easyeda-schematic-review-skill", stage5["skills"])
 
-    def test_stage8_plan_binding(self):
-        project=self.data("board.eprj2",{})
-        enet=self.data("board.enet",{"net":"CLK"})
-        board=dict(components={"U1":{"side":"top"}},copper_layers=[1,2])
-        placement=self.data("placement.json",board)
-        digest=lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
-        constraints=dict(expected_stackup=[1,2],allowed_sides=["top"],allowed_copper_layers=[1],
-                         min_width_mil=4,min_via_diameter_mm=.5,min_via_hole_mm=.25)
-        plan=dict(fanout_and_vias=["north"],corridors_and_return={"gnd_return_corridor":"bottom"},
-                  routing_split=dict(locked_nets=["CLK"],auto_routing_whitelist=[],ignore_nets=["CLK"]),
-                  baseline=dict(enet_sha256=digest(enet),placement_sha256=digest(placement)),constraints=constraints)
-        file=self.data("plan.json",plan)
-        locks=verify.parse_lock((ROOT/"ours/official.lock").read_bytes())
-        base="project-sha256:"+digest(project)+";enet-sha256:"+digest(enet)
-        row=dict(stage="8",approver="user",workflow="7step-v2",at="2026-01-01T00:00:00Z",project=str(project),official=locks,
-                 quote="1. (Recommended) 确认四段式布线规划单，可以开始：布线")
-        def sign():
-            row["input"]=base+";routing-plan-sha256:"+digest(file)
-        def check(ok,entries=None,**changes):
-            args=dict(project=project,stage="8",input_file=file,enet_file=enet,placement_baseline=placement,
-                      approvals=self.data("ledger.json",{"entries":[row] if entries is None else entries}))
-            args.update(changes)
-            return self.cli("check-approval",ok,**{k:v for k,v in args.items() if v is not None})
-        sign()
-        result=check(True)
-        self.assertEqual(result["verified_inputs"]["placement-baseline"]["sha256"],digest(placement))
-        from datetime import datetime, timedelta, timezone
-        now = datetime.now(timezone.utc)
-        delegated = dict(row, approver="delegate:router", at=now.isoformat())
-        grant = dict(workflow="7step-v2", project=str(project), delegate=delegated["approver"],
-                     allowed_stages=["8"], issued_at=(now-timedelta(hours=1)).isoformat(),
-                     expires_at=(now+timedelta(hours=1)).isoformat(), max_entries=1, quote="授权本轮布线")
-        with tempfile.TemporaryDirectory() as external:
-            grant_path = Path(external)/"delegation.json"
-            grant_path.write_text(json.dumps(grant), encoding="utf8")
-            check(False, entries=[delegated], delegation_file=grant_path)
-            grant["allow_copper_routing"] = True
-            grant_path.write_text(json.dumps(grant), encoding="utf8")
-            approved = check(True, entries=[delegated], delegation_file=grant_path)
-            self.assertEqual(approved["delegation_sha256"], digest(grant_path))
-            self.assertEqual(Path(approved["delegation_path"]), grant_path.resolve())
-        check(True,routing_plan=file,input_file=project)
-        check(False,enet_file=None)
-        check(False,placement_baseline=None)
-        row["input"]=base
-        check(False)
-        sign()
-        file.write_bytes(file.read_bytes()+b" ")
-        check(False)
-        sign()
-        placement.write_bytes(placement.read_bytes()+b" ")
-        check(False)
-        plan["baseline"]["placement_sha256"]=digest(placement)
-        constraints["expected_stackup"]=[2,1]
-        self.data("plan.json",plan)
-        sign()
-        self.assertIn("stackup",check(False)["error"])
-        constraints["expected_stackup"]=[1,2]
-        constraints["allowed_sides"]=["bottom"]
-        self.data("plan.json",plan)
-        sign()
-        self.assertIn("side",check(False)["error"])
+        # Missing official sub-skill directory or empty entry file fails deterministically.
+        partial = self.root / "partial_official"
+        partial.mkdir()
+        for repo, entry_rel in verify.OFFICIAL_SUBSKILL_ENTRIES.items():
+            if repo == "easyeda-enhanced-schematic-skill":
+                continue
+            target = partial / repo / entry_rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("# official skill stub\n", encoding="utf8")
+        miss = self.cli("check-official", False, official_dir=partial, stage="4")
+        self.assertEqual(miss["missing"][0]["skill"], "easyeda-enhanced-schematic-skill")
 
+        # Populating the missing skill (even with extra untracked/node_modules files) passes.
+        enh_file = partial / "easyeda-enhanced-schematic-skill/SKILL.md"
+        enh_file.parent.mkdir(parents=True, exist_ok=True)
+        enh_file.write_text("---\nname: easyeda-schematic-net-fanout\nversion: 9.9.9\n---\n# Custom latest\n", encoding="utf8")
+        (partial / "easyeda-format-skill/node_modules_marker.txt").write_text("local ajv install", encoding="utf8")
+        ok_latest = self.cli("check-official", True, official_dir=partial)
+        self.assertEqual(ok_latest["skills"]["easyeda-enhanced-schematic-skill"]["version"], "9.9.9")
 
-        constraints["allowed_sides"]=["top"]
-        # Sign a valid A before changing the external plan to B.
-        self.data("plan.json",plan)
-        sign()
-        start_a = dict(row)
-        initial_project = digest(project)
-        plan["baseline"]["project_sha256"] = initial_project
-        plan["fanout_and_vias"] = ["south"]
-        self.data("plan.json",plan)
-        sign()
-        start_b = dict(row)
-        repair = dict(row,kind="repair",at="2026-01-02T00:00:00Z",quote="确认局部返修 [CLK]：修复走线",targets=["CLK"])
-        check(False,entries=[start_a,repair],repair_quote=repair["quote"])
-        check(True,entries=[start_b])
-        project.write_bytes(b"board after routing")
-        repair["input"] = repair["input"].replace("project-sha256:"+initial_project,
-                                                  "project-sha256:"+digest(project))
-        wrong_start = dict(start_b,input=repair["input"])
-        check(False,entries=[wrong_start])
-        check(False,entries=[wrong_start,repair],repair_quote=repair["quote"])
-        result = check(True,entries=[start_a,start_b,repair],repair_quote=repair["quote"])
-        self.assertEqual(result["kind"],"repair")
-        self.assertEqual(result["targets"],["CLK"])
-
-    def test_live_project_cli(self):
-        # Isolated installation exercises real CLI exit codes and fixed skill-relative paths.
-        script=self.root/"skill/ours/scripts/verify_pcb_plus.py"
-        script.parent.mkdir(parents=True)
-        shutil.copyfile(SCRIPT,script)
-        ours=script.parent.parent
-        (ours/"official.lock").write_text("api "+"a"*40)
-        project=self.data("demo.eprj3",{"board":1})
-        enet=self.data("export.enet",{"net":"VCC"})
-        extra=self.data("spec.json",{"spec":1})
-        digest=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
-        project_token="project-sha256:"+digest(project)
-        net_token="enet-sha256:"+digest(enet)
-        def check(tokens,source,ok,*options):
-            row=dict(stage="3",project=str(project),approver="user",workflow="7step-v2",input=tokens,
-                     at="2026-11-27T00:00:00Z",quote="可以开始：库冻结",official={"api":"a"*40})
-            (ours/"approvals.json").write_text(json.dumps({"entries":[row]}))
-            run=subprocess.run([sys.executable,"-B",str(script),"check-approval","--project",str(project),
-                                "--stage","3","--input-file",str(source),*options],capture_output=True,text=True)
-            res=json.loads(run.stdout)
-            self.assertEqual((run.returncode,res["ok"]),(0 if ok else 1,ok),res)
-            return res
-        both=project_token+";"+net_token
-        res=check(both,enet,True)
-        external=self.root/"separate-ledger.json"
-        shutil.copyfile(ours/"approvals.json",external)
-        check(both,enet,True,"--approvals",str(external))
-        self.assertEqual(res["project_sha256"],digest(project))
-        self.assertEqual(res["verified_inputs"]["enet-sha256"]["path"],str(enet.resolve()))
-        check(both+";sha256:"+digest(extra),extra,True,"--enet-file",str(enet),"--input-tag","sha256")
-        check(both+";free text",enet,False)
-        check(both+";"+net_token,enet,False)
-        check(both,extra,False,"--enet-file",str(enet))
-        old=self.root/"old.eprj3"
-        shutil.copyfile(project,old)
-        check(project_token,old,False)
-        project.write_bytes(b"updated")
-        check(both,enet,False)
-        check(project_token,old,False)
-        project.unlink()
-        check(both,enet,False)
-        project.mkdir()
-        check(project_token,project,False)
-        (project/"a").write_bytes(b"A")
-        (project/"b").write_bytes(b"B")
-        parts=[b"a",b"A",b"b",b"B"]
-        directory_hash=hashlib.sha256(b"".join(len(v).to_bytes(8,"big")+v for v in parts)).hexdigest()
-        check("project-sha256:"+directory_hash,project,True)
-        (project/"a").rename(project/"c")
-        check("project-sha256:"+directory_hash,project,False)
+    def test_project_hash_file_and_eprj3_dir(self):
+        single = self.data("demo.eprj2", {"board": 1})
+        self.assertEqual(verify.project_hash(single), hashlib.sha256(single.read_bytes()).hexdigest())
+        proj_dir = self.root / "demo.eprj3"
+        proj_dir.mkdir()
+        with self.assertRaisesRegex(ValueError, "empty project directory"):
+            verify.project_hash(proj_dir)
+        (proj_dir / "a").write_bytes(b"A")
+        (proj_dir / "b").write_bytes(b"B")
+        parts = [b"a", b"A", b"b", b"B"]
+        expected = hashlib.sha256(b"".join(len(v).to_bytes(8, "big") + v for v in parts)).hexdigest()
+        self.assertEqual(verify.project_hash(proj_dir), expected)
 
     def test_stage3_first_article_and_freeze(self):
         import copy
-        locks = verify.parse_lock((ROOT / "ours/official.lock").read_bytes())
         work = self.root / "work"
         work.mkdir()
         proj_eprj2 = work / "buck_module.eprj2"
         old_proj = work / "legacy_active.eprj2"
         proj_eprj2.write_bytes(b"initial-eprj2")
         old_proj.write_bytes(b"stale-eprj2")
-        spec_file = self.data("handoff_spec.json", {"rail": "3V3"})
-        spec_sha = hashlib.sha256(spec_file.read_bytes()).hexdigest()
-
-        # 1. Ordinary Stage 3 start via check-approval still succeeds without trial/freeze evidence.
-        def ledger_for(proj_path, stage="3", quote="确认接棒输入与工艺偏好，可以开始：库冻结"):
-            p_sha = verify.project_hash(proj_path)
-            entry = dict(
-                workflow="7step-v2",
-                stage=stage,
-                approver="user",
-                project=str(proj_path),
-                input=f"project-sha256:{p_sha};sha256:{spec_sha}",
-                quote=quote,
-                at="2026-12-17T01:00:00Z",
-                official={"easyeda-api-skill": locks["easyeda-api-skill"]},
-            )
-            return self.data("stage3_ledger.json", {"entries": [entry]})
-
-        ordinary = self.cli(
-            "check-approval",
-            True,
-            stage="3",
-            project=proj_eprj2,
-            input_file=spec_file,
-            input_tag="sha256",
-            approvals=ledger_for(proj_eprj2),
-        )
-        self.assertEqual(ordinary["stage"], "3")
-        self.assertNotIn("library_verification", ordinary)
 
         bom = {
             "U1": {
@@ -387,7 +145,8 @@ class Checks(unittest.TestCase):
         }
         base_evidence = {
             "created": {
-                "method": "dmt_Project.createProject",
+                "project_mode": "existing",
+                "method": "dmt_Project.openProject",
                 "path": str(proj_eprj2),
                 "format": "eprj2",
                 "project_id": "proj_uuid_1001",
@@ -430,19 +189,6 @@ class Checks(unittest.TestCase):
         trial_res = self.cli("check-library", True, project=proj_eprj2, bom=bom_path,
                              evidence=ev_trial_path, phase="trial")
         self.assertEqual((trial_res["phase"], trial_res["ref"], trial_res["frozen_refs"]), ("trial", "U1", []))
-        joint_trial = self.cli(
-            "check-approval",
-            True,
-            stage="3",
-            project=proj_eprj2,
-            input_file=spec_file,
-            input_tag="sha256",
-            approvals=ledger_for(proj_eprj2),
-            library_phase="trial",
-            bom=bom_path,
-            library_evidence=ev_trial_path,
-        )
-        self.assertEqual(joint_trial["library_verification"]["phase"], "trial")
 
         # 2. Full BOM freeze after batch copy under the exact same project, format, and interfaces.
         proj_eprj2.write_bytes(b"frozen-all-bom-eprj2")
@@ -492,33 +238,107 @@ class Checks(unittest.TestCase):
             },
             "parts": frozen_parts,
         }
+        # Skipping pre-work vendor demo / oshwhub search MUST block library freeze:
+        no_reuse_res = self.cli("check-library", False, project=proj_eprj2, bom=bom_path,
+                                evidence=self.data("freeze_no_reuse.json", freeze_evidence), phase="freeze")
+        self.assertIn("reuse_search_required", no_reuse_res["error"])
+
+        freeze_evidence["reuse"] = {
+            "blocks": [
+                {
+                    "block": "3V3_Buck_Power",
+                    "refs": ["U1", "R1", "C1"],
+                    "searches": [
+                        {"source": "vendor_demo", "query": "TPS62177 EVM TI layout"},
+                        *self.project_search("TPS62177DQCR", "TPS62177", "3.3V 降压"),
+                    ],
+                    "level": "level_1",
+                    "selected_source": "https://oshwhub.com/example/reference-board",
+                    "candidates": [{"url": "https://oshwhub.com/example/reference-board",
+                                    "match": "high", "analysis": "Compatible package and layer stack"}],
+                    "reason": "封装 DQCR 与双层功率环路兼容，直接复用原理图、相对摆位与主干铜",
+                }
+            ]
+        }
+        missing_search = json.loads(json.dumps(freeze_evidence))
+        missing_search["reuse"]["blocks"][0]["searches"].pop()
+        blocked = self.cli("check-library", False, project=proj_eprj2, bom=bom_path,
+                           evidence=self.data("freeze_missing_search.json", missing_search), phase="freeze")
+        self.assertIn("oshwhub_dual_search_required", blocked["error"])
+        for mode in ("pending", "inside"):
+            invalid = json.loads(json.dumps(freeze_evidence))
+            block = invalid["reuse"]["blocks"][0]
+            if mode == "pending":
+                block["candidates"][0]["match"] = "pending"
+                expected = "unverified_selected_project"
+            else:
+                block.update(searches=[dict(source="local_refs", query=str(proj_eprj2))],
+                             selected_source=str(proj_eprj2), candidates=[])
+                expected = "local reference inside target project"
+            result = self.cli("check-library", False, project=proj_eprj2, bom=bom_path,
+                              evidence=self.data("bad_selection.json", invalid), phase="freeze")
+            self.assertIn(expected, result["error"])
         ev_freeze_path = self.data("freeze_ok.json", freeze_evidence)
         freeze_report = self.root / "library_freeze_report.json"
         freeze_res = self.cli("check-library", True, project=proj_eprj2, bom=bom_path,
                               evidence=ev_freeze_path, phase="freeze", out_report=freeze_report)
         self.assertEqual(freeze_res["frozen_refs"], ["C1", "R1", "U1"])
+        self.assertEqual(freeze_res["reuse"]["block_count"], 1)
         self.assertTrue(json.loads(freeze_report.read_bytes())["ok"])
-        freeze_ledger = ledger_for(proj_eprj2)
-        joint_freeze = self.cli(
-            "check-approval",
-            True,
-            stage="3",
-            project=proj_eprj2,
-            input_file=spec_file,
-            input_tag="sha256",
-            approvals=freeze_ledger,
-            library_phase="freeze",
-            bom=bom_path,
-            library_evidence=ev_freeze_path,
-        )
-        self.assertEqual(joint_freeze["library_verification"]["frozen_refs"], ["C1", "R1", "U1"])
-        self.cli("check-approval", False, stage="6", project=proj_eprj2, input_file=spec_file,
-                 approvals=ledger_for(proj_eprj2, stage="6", quote="可以开始：板框机械"),
-                 library_phase="freeze", bom=bom_path, library_evidence=ev_freeze_path)
-        self.cli("check-approval", False, stage="3", project=proj_eprj2, input_file=spec_file,
-                 input_tag="sha256", approvals=freeze_ledger, library_phase="freeze", bom=bom_path)
 
-        # Helper asserting a failure blocks BOTH trial and freeze (including check-approval freeze gate).
+        # A separate research worker owns the plan and captures, not the EDA evidence.
+        handoff = self.root / "research" / "request-1"
+        handoff.mkdir(parents=True)
+        evidence = json.loads(json.dumps(freeze_evidence))
+        plan = evidence.pop("reuse")
+        block = plan["blocks"][0]
+        block.update(level="level_3", selected_source="vendor application note")
+        block["candidates"][0].update(match="partial", analysis="Only the circuit topology matches")
+        for row in block["searches"]:
+            if "capture" in row:
+                capture = handoff / row["capture"]
+                capture.write_bytes((self.root / row["capture"]).read_bytes())
+        plan_path = handoff / "reuse.json"
+        plan_path.write_text(json.dumps(plan), encoding="utf8")
+        args = dict(phase="freeze", project=proj_eprj2, bom=bom_path, reuse_plan=plan_path,
+                    evidence=self.data("separate_evidence.json", evidence))
+        summary = self.cli("check-reuse", plan=plan_path, bom=bom_path)
+        self.assertEqual(self.cli("check-library", **args)["reuse"], summary)
+        self.assertNotIn("searches", summary["blocks"][0])
+        evidence["reuse_plan_sha256"] = summary["plan_sha256"]
+        review = self.data("reviewed.json", evidence)
+        args["evidence"] = review
+        self.cli("check-library", **args)
+        self.cli("check-library", False, **dict(args, evidence=ev_freeze_path))
+        plan_path.write_text(json.dumps(plan, indent=2), encoding="utf8")
+        self.assertIn("reviewed reuse plan changed", self.cli("check-library", False, **args)["error"])
+        plan_path.write_text(json.dumps(plan), encoding="utf8")
+        capture.unlink()  # A same-named file still exists beside the EDA evidence.
+        self.assertIn("invalid search capture", self.cli("check-library", False, **args)["error"])
+
+        capture.write_bytes((self.root / capture.name).read_bytes())
+        local = dict(source="local_refs", query="owner.epro2")
+        block.update(level="level_1", selected_source=local["query"])
+        block["searches"].append(local)
+        block["candidates"][0]["match"] = "high"
+        with ZipFile(handoff / local["query"], "w") as archive:
+            archive.writestr("project.json", '{"title":"owner export"}')
+        plan_path.write_text(json.dumps(plan), encoding="utf8")
+        summary = self.cli("check-reuse", plan=plan_path, bom=bom_path)
+        self.assertEqual(summary["blocks"][0]["candidate_count"], 1)
+        evidence["reuse_plan_sha256"] = summary["plan_sha256"]
+        args["evidence"] = self.data("reviewed.json", evidence)
+        self.assertEqual(self.cli("check-library", **args)["reuse"], summary)
+        local["source_url"] = "https://oshwhub.com/example/unrelated"
+        plan_path.write_text(json.dumps(plan), encoding="utf8")
+        self.cli("check-reuse", False, plan=plan_path, bom=bom_path)
+        local["source_url"] = block["candidates"][0]["url"]
+        plan_path.write_text(json.dumps(plan), encoding="utf8")
+        self.cli("check-reuse", plan=plan_path, bom=bom_path)
+        (handoff / local["query"]).unlink()
+        self.cli("check-reuse", False, plan=plan_path, bom=bom_path)
+
+        # Helper asserting a failure blocks BOTH trial and freeze.
         idx = 0
         def assert_blocks_freeze(mutator, *, trial_also_fails=True):
             nonlocal idx
@@ -533,9 +353,6 @@ class Checks(unittest.TestCase):
             proj_eprj2.write_bytes(b"frozen-all-bom-eprj2")
             self.cli("check-library", False, project=proj_eprj2, bom=bom_path,
                      evidence=bad_path, phase="freeze")
-            self.cli("check-approval", False, stage="3", project=proj_eprj2, input_file=spec_file,
-                     input_tag="sha256", approvals=freeze_ledger,
-                     library_phase="freeze", bom=bom_path, library_evidence=bad_path)
 
         # 3. Stale active project (not switched / open_return shortcut) -> blocks trial & freeze.
         assert_blocks_freeze(lambda d: d["active"].update(path=str(old_proj)))
@@ -596,30 +413,82 @@ class Checks(unittest.TestCase):
         self.cli("check-library", False, project=proj_eprj2, bom=bom_path, evidence=inside_ev, phase="freeze")
         inside_ev.unlink()
 
-        # 9. Format neutrality: folder-based .eprj3 project with path + id selectors and valid reread retry also passes.
-        eprj3_root = self.root / "v3work" / "power_stage.eprj3"
-        eprj3_root.mkdir(parents=True)
-        (eprj3_root / "project.json").write_bytes(b'{"v":3}')
+        # 9. From-scratch .eprj3 creation via official easyeda-eprj3-skill build.js (both *.eprj3 dir and plain dir with index).
+        eprj3_root = self.root / "v3work" / "power_stage"
+        (eprj3_root / "sch").mkdir(parents=True)
+        (eprj3_root / "pcb").mkdir(parents=True)
+        eprj3_index = eprj3_root / "power_stage.eprj3"
+        eprj3_index.write_bytes(b'{"v":3}')
+        (eprj3_root / "sch" / "P1.esch2").write_bytes(b'{"type":"DOCHEAD"}||{"uuid":"36bd21b4fdf35d02"}|\n')
+        design_file = self.data("authored_design.json", {"name": "power_stage", "parts": []})
+        build_rep = self.data("build_report.json", {"ok": True, "mode": "schematic-only"})
         eprj3_trial_sha = verify.project_hash(eprj3_root)
         eprj3_ev = copy.deepcopy(freeze_evidence)
         for section in ("created", "active", "reopened", "batch"):
             eprj3_ev[section]["path"] = str(eprj3_root)
             eprj3_ev[section]["format"] = "eprj3"
-            eprj3_ev[section]["project_id"] = "proj_v3_2002"
-        eprj3_ev["copy"]["library"] = {"kind": "path", "value": str(eprj3_root)}
+            eprj3_ev[section]["project_id"] = "3cd0f2168c2f4626"
+        eprj3_ev["created"].update(
+            project_mode="from_scratch",
+            method="easyeda-eprj3-skill/scripts/build.js",
+            command=f"node scripts/build.js --design {design_file} --dir {eprj3_root} --schematic-only --report {build_rep}",
+            design_path=str(design_file),
+            build_report=str(build_rep),
+        )
+        eprj3_ev["copy"]["library"] = {"kind": "uuid", "value": "3cd0f2168c2f4626"}
         eprj3_ev["place"]["library"] = {"kind": "id", "value": "embedded_v3_lib"}
         eprj3_ev["place"]["attempts"] = 2
         eprj3_ev["place"]["reread_before_retry"] = True
-        eprj3_ev["batch"]["copy"]["library"] = {"kind": "path", "value": str(eprj3_root)}
+        eprj3_ev["batch"]["copy"]["library"] = {"kind": "uuid", "value": "3cd0f2168c2f4626"}
         eprj3_ev["batch"]["place"]["library"] = {"kind": "id", "value": "embedded_v3_lib"}
         eprj3_ev["reopened"]["project_sha256"] = eprj3_trial_sha
         ev_v3_trial = self.data("v3_trial.json", eprj3_ev)
         self.cli("check-library", True, project=eprj3_root, bom=bom_path, evidence=ev_v3_trial, phase="trial")
-        (eprj3_root / "devices.json").write_bytes(b'{"frozen":3}')
+        self.cli("check-library", True, project=eprj3_index, bom=bom_path, evidence=ev_v3_trial, phase="trial")
+        (eprj3_root / "pcb" / "PCB1.epcb2").write_bytes(b'{"frozen":3}')
         eprj3_ev["batch"]["project_sha256"] = verify.project_hash(eprj3_root)
         ev_v3_freeze = self.data("v3_freeze.json", eprj3_ev)
         v3_res = self.cli("check-library", True, project=eprj3_root, bom=bom_path, evidence=ev_v3_freeze, phase="freeze")
         self.assertEqual((v3_res["format"], v3_res["frozen_refs"]), ("eprj3", ["C1", "R1", "U1"]))
+
+        # 9b. From-scratch mode enforcement: missing project_mode, silent .eprj2 creation, or bypassing build.js without exception MUST fail.
+        assert_blocks_freeze(lambda d: d["created"].pop("project_mode"))
+        scratch_eprj2_bad = copy.deepcopy(freeze_evidence)
+        scratch_eprj2_bad["created"].update(project_mode="from_scratch", method="dmt_Project.createProject")
+        err_eprj2 = self.cli("check-library", False, project=proj_eprj2, bom=bom_path,
+                             evidence=self.data("scratch_eprj2_bad.json", scratch_eprj2_bad), phase="trial")
+        self.assertIn("from_scratch_requires_eprj3", err_eprj2["error"])
+
+        # Explicit format_exception (either user_requested or documented official failure) is audited and allowed.
+        scratch_eprj2_exc = copy.deepcopy(scratch_eprj2_bad)
+        scratch_eprj2_exc["created"]["format_exception"] = {
+            "user_requested": False,
+            "failed_command": "node scripts/build.js --design design.json --dir work --report build.json",
+            "error_output": "client bridge version check failed",
+            "reason": "official eprj3 builder unavailable in current environment",
+        }
+        proj_eprj2.write_bytes(b"trial-saved-eprj2")
+        self.cli("check-library", True, project=proj_eprj2, bom=bom_path,
+                 evidence=self.data("scratch_eprj2_exc.json", scratch_eprj2_exc), phase="trial")
+
+        # From-scratch .eprj3 bypassing build.js/init.js without official_entry_exception MUST fail.
+        v3_bypass = copy.deepcopy(eprj3_ev)
+        v3_bypass["created"] = {
+            "project_mode": "from_scratch",
+            "method": "dmt_Project.createProject",
+            "path": str(eprj3_root),
+            "format": "eprj3",
+            "project_id": "3cd0f2168c2f4626",
+        }
+        err_bypass = self.cli("check-library", False, project=eprj3_root, bom=bom_path,
+                              evidence=self.data("v3_bypass.json", v3_bypass), phase="freeze")
+        self.assertIn("from_scratch_requires_official_eprj3_build", err_bypass["error"])
+
+        # Missing or inside-project design_path / build_report when using build.js MUST fail.
+        v3_no_rep = copy.deepcopy(eprj3_ev)
+        v3_no_rep["created"].pop("build_report")
+        self.cli("check-library", False, project=eprj3_root, bom=bom_path,
+                 evidence=self.data("v3_no_rep.json", v3_no_rep), phase="freeze")
 
         # 10. Slash-drift path, leftover non-BOM R_TEST, blind timeout retry, and dual-view readback binding.
         if proj_eprj2.as_posix() != str(proj_eprj2):
@@ -685,20 +554,213 @@ class Checks(unittest.TestCase):
         self.cli("check-library", False, project=proj_eprj2, bom=bom_path,
                  evidence=self.data("dual_bad_rb.json", dual_bad), phase="freeze")
 
-    def test_approval_cli_sources(self):
-        src=self.data("snapshot",{})
-        base=[sys.executable,"-B",str(SCRIPT),"check-approval","--project",str(self.root/"a.eprj3"),"--stage","3"]
-        for extra in ([],["--input","self-reported"],
-                      ["--input-file",str(src),"--lock",str(src)]):
-            run=subprocess.run(base+extra,capture_output=True,text=True)
-            self.assertEqual(run.returncode,2)
-            self.assertFalse(json.loads(run.stdout)["ok"])
-        res=self.cli("check-approval",False,project=self.root/"a.eprj3",stage=3,input_file=src)
-        for key,name in (("lock","official.lock"),("approvals","approvals.json")):
-            p=ROOT/"ours"/name
-            self.assertEqual(res[key+"_path"],str(p))
-            self.assertEqual(res[key+"_sha256"],hashlib.sha256(p.read_bytes()).hexdigest())
-        self.assertEqual(res["input_file"],str(src.resolve()))
+    def project_search(self, model, family, function, hit=True):
+        url = "https://oshwhub.com/example/reference-board"
+        rows = []
+        for route, kind, query in [("internal", "model", model), ("internal", "family", family),
+                                   ("site", "function", "site:oshwhub.com " + function)]:
+            links = [url] if hit and kind == "model" else []
+            excerpt = "Reference board" if links else "No results found"
+            capture = model + "-" + kind + ".txt"
+            (self.root / capture).write_text("\n".join([query, excerpt, *links]), encoding="utf8")
+            rows.append(dict(source="oshwhub", route=route, kind=kind, query=query,
+                             results=links, capture=capture, excerpt=excerpt))
+        return rows
+
+    def test_reuse_project_evidence(self):
+        url = "https://oshwhub.com/example/reference-board"
+        block = dict(block="Monitor", refs=["U1"], level="level_3", selected_source="datasheet.pdf",
+                     reason="Only the application circuit is compatible",
+                     searches=[dict(source="vendor_demo", query="sensor EVM"),
+                               dict(source="github", query="sensor pcb"),
+                               dict(source="oshwhub", query="MCU123 SNS42 温湿度")])
+        bom = self.data("bom.json", {"U1": {"mpn": "SNS42-AD1B-R2"}})
+
+        def check(error=None):
+            result = self.cli("check-reuse", not error, plan=self.data("plan.json", {"blocks": [block]}), bom=bom)
+            if error:
+                self.assertIn(error, result["error"])
+
+        check("oshwhub_route_required")
+        block["searches"].pop()
+        check("oshwhub_dual_search_required")
+        model, family, function = self.project_search("SNS42-AD1B-R2", "SNS42", "温湿度计")
+        block["searches"].extend([model, function])
+        check("oshwhub_keyword_coverage_required")
+        block["searches"].append(family)
+        check("candidate_review_required")
+        block["candidates"] = []
+        check("candidate_coverage_mismatch")
+        candidate = dict(url=url, match="high", analysis="Same sensor and MCU package")
+        block["candidates"].append(candidate)
+        check("review_or_reuse_project_first")
+        candidate["match"] = "pending"
+        check("review_or_reuse_project_first")
+        candidate.update(match="partial", analysis="Sensor matches but the MCU footprint differs")
+        check()
+        function["route"] = "internal"
+        check("invalid oshwhub query")
+        function["route"] = "site"
+        model["status"] = "blocked"
+        check("search_not_completed")
+        del model["status"]
+        model["results"] = []
+        check("search_result_links_mismatch")
+        model["results"] = ["https://oshwhub.com.invalid/user/board"]
+        check("invalid oshwhub project URL")
+        model["results"] = [url]
+        model["excerpt"] = "unrecorded result"
+        check("search_capture_mismatch")
+        del model["capture"]
+        check("search_capture_required")
+        block.update(level="level_2", selected_source=url)
+        candidate["match"] = "high"
+        check()
+        model["query"] = "OTHER123"
+        check("bom_component_model_search_required")
+
+    def test_reuse_search_integrity(self):
+        bom = self.data("bom.json", {"U1": {"mpn": "MCU123-A"}, "U2": {"mpn": "SNS42-B"},
+                                     "R1": {"mpn": "RES123"}})
+        model, family, function = self.project_search("MCU123-A", "MCU123", "sensor station", False)
+        sensor = self.project_search("SNS42-B", "SNS42", "temperature", False)[0]
+        vendor = dict(source="vendor_demo", query="MCU123 demo board")
+        block = dict(block="core", refs=["U1", "U2", "R1"], searches=[vendor, model, family, function, sensor],
+                     candidates=[], reason="No available project", level="none_found")
+
+        def check(error=None, **changes):
+            plan = self.data("plan.json", {"blocks": [dict(block, **changes)]})
+            result = self.cli("check-reuse", not error, plan=plan, bom=bom)
+            if error:
+                self.assertIn(error, result["error"])
+
+        check()
+        check("invalid refs", refs=[])
+        check("uncovered critical BOM", refs=["U1", "R1"], searches=block["searches"][:-1])
+        check("bom_component_model_search_required", searches=block["searches"][:-1])
+        check("bom_component_model_search_required", key_refs=["R1"])
+        check("search_not_completed", searches=[dict(vendor, status="blocked"), *block["searches"][1:]])
+        check("duplicate_search_capture", searches=[*block["searches"], model])
+        path = self.root / model["capture"]
+        original = path.read_text(encoding="utf8")
+        path.write_text(model["query"], encoding="utf8")
+        model["excerpt"] = "MCU1"
+        check("search_capture_mismatch")
+        model["excerpt"] = "No results found"
+        url = "https://oshwhub.com/example/reference-board"
+        path.write_text(original + "\n[reference](" + url + "?ref=1)", encoding="utf8")
+        check("search_result_links_mismatch")
+        path.write_text(original, encoding="utf8")
+        block.update(level="level_1", selected_source=url)
+        model.update(query="“MCU123-A”", results=["https://www.oshwhub.com/example/reference-board/?ref=1"])
+        model["excerpt"] = "Reference board"
+        path.write_text("\n".join([model["query"], model["excerpt"], url]), encoding="utf8")
+        c = dict(url=url, match="partial", analysis="compatible core and package")
+        block["candidates"].append(c)
+        check()
+        for state in ("pending", "rejected"):
+            c["match"] = state
+            check("unverified_selected_project")
+        c["match"] = "partial"
+        check("unverified_selected_project", selected_source="https://oshwhub.com/example/other")
+        vendor["results"] = ["https://vendor.example/reference"]
+        block["candidates"].append(dict(c, url=vendor["results"][0], match="high"))
+        check("select_high_match_project")
+        block["selected_source"] = vendor["results"][0]
+        check()
+        for row, query, error in [(family, "ab", "invalid_family_search"),
+                                  (function, "site:oshwhub.com MCU123 station", "function_contains_model"),
+                                  (model, "MCU123-A SNS42-B", "oshwhub_keyword_required")]:
+            old = row["query"]
+            row.pop("capture")
+            row.pop("excerpt")
+            row["query"] = query
+            check(error)
+            row["query"] = old
+
+    def test_reuse_search_gate(self):
+        bom = self.data("bom.json", {"U1": {"mpn": "HUB_IC"}, "J1": {"mpn": "TYPEC_16P"}})
+        valid_plan = {
+            "blocks": [
+                {
+                    "block": "USB2_4Port_Core",
+                    "refs": ["U1"],
+                    "searches": [
+                        {"source": "vendor_demo", "query": "4-port USB 2.0 hub reference schematic"},
+                        *self.project_search("HUB_IC", "HUB", "四口 USB2.0 集线器 双层"),
+                    ],
+                    "level": "level_1",
+                    "selected_source": "https://oshwhub.com/example/reference-board",
+                    "candidates": [{"url": "https://oshwhub.com/example/reference-board",
+                                    "match": "high", "analysis": "Compatible package and layer stack"}],
+                    "reason": "双层顶层差分加底层 5V 主干分工成熟，直接迁移原理图、相对摆位与顶底分工",
+                },
+                {
+                    "block": "Custom_Sensor_Header",
+                    "candidates": [],
+                    "refs": ["J1"],
+                    "searches": [
+                        *self.project_search("TYPEC_16P", "TYPEC", "专用四线工业接口板", False),
+                        {"source": "github", "query": "custom-4pin-sensor-breakout kicad"},
+                    ],
+                    "level": "none_found",
+                    "reason": "结构安装孔距为定制外壳尺寸，无现成工程，按手册自行摆布连接器",
+                },
+            ]
+        }
+        res = self.cli("check-reuse", True, plan=self.data("reuse_ok.json", valid_plan), bom=bom)
+        self.assertEqual(res["block_count"], 2)
+
+        # User-supplied local_refs hit passes directly without redundant external queries:
+        local_hit = {
+            "blocks": [{
+                "block": "Provided_Demo", "refs": ["U1"],
+                "searches": [{"source": "local_refs", "query": "refs/vendor_evm.epro2"}],
+                "level": "level_2",
+                "selected_source": "refs/vendor_evm.epro2",
+                "reason": "负责人已提供原厂四层评估板，迁移原理图与相对摆位后按双层重布",
+            }]
+        }
+        local_plan = self.data("reuse_local.json", local_hit)
+        invalid = self.cli("check-reuse", False, plan=local_plan)
+        self.assertIn("invalid local reference project", invalid["error"])
+        (self.root / "refs").mkdir()
+        with ZipFile(self.root / "refs/vendor_evm.epro2", "w") as archive:
+            archive.writestr("project.json", '{"title":"Vendor EVM"}')
+        self.cli("check-reuse", True, plan=local_plan)
+
+        # Only 1 external channel searched (skipping oshwhub/github) -> blocked!
+        one_ext = {
+            "blocks": [{
+                "block": "Half_Searched",
+                "searches": [{"source": "vendor_demo", "query": "HUB_IC datasheet"}],
+                "level": "none_found",
+                "reason": "只看了手册没搜开源社区就想自建",
+            }]
+        }
+        err_one = self.cli("check-reuse", False, plan=self.data("reuse_one.json", one_ext))
+        self.assertIn("external_reuse_search_insufficient", err_one["error"])
+
+        # Missing selected_source when level != none_found -> blocked!
+        no_sel = {
+            "blocks": [{
+                "block": "Missing_Selected",
+                "searches": [
+                    {"source": "vendor_demo", "query": "HUB_IC EVM"},
+                    {"source": "oshwhub", "query": "HUB_IC"},
+                ],
+                "level": "level_1",
+                "reason": "声称复用但没写采用来源",
+            }]
+        }
+        err_sel = self.cli("check-reuse", False, plan=self.data("reuse_nosel.json", no_sel))
+        self.assertIn("selected_source required", err_sel["error"])
+
+        # Unknown BOM designator in block refs -> blocked!
+        bad_ref = json.loads(json.dumps(valid_plan))
+        bad_ref["blocks"][0]["refs"] = ["U99"]
+        err_ref = self.cli("check-reuse", False, plan=self.data("reuse_badref.json", bad_ref), bom=bom)
+        self.assertIn("unknown BOM designators", err_ref["error"])
 
     def test_netlist(self):
         nets={"I2C_SDA":["U1.1","L1.1"],"IIC_SDA":["U1.2"],"FB":["U1.3","U2.1"],"VOUT":["L1.2","C1.1"]}
@@ -863,6 +925,10 @@ class Checks(unittest.TestCase):
         self.cli("check-copper", True, board=self.data("both_ab.json", both_ab))
         poured = dict(early_pour, fills=[{"layer": 1, "net": "GND", "filled": True, "loops": [["R", -10, 40, 50, 50, 0]]}])
         self.cli("check-copper", True, board=self.data("poured.json", poured))
+        # Post-route empty copper board (0 lines, 0 vias, 0 pours, 0 fills) MUST fail check-copper when not --pre-autoroute:
+        unrouted = dict(base, lines=[], vias=[], pours=[], fills=[])
+        unrouted_res = self.cli("check-copper", False, board=self.data("unrouted_post.json", unrouted))
+        self.assertIn(["empty_copper_evidence"], unrouted_res["constraint_issues"])
 
     def test_bridge_values_and_pairs(self):
         nets={"AGND":["R1.1","U1.1"],"GND":["R1.2","L1.1"],"GNDA":["L1.2","C1.1"]}
@@ -971,7 +1037,7 @@ class Checks(unittest.TestCase):
         self.assertFalse(verify.inspect([req],lines,fills,[via])[0]["passed"])
 
     def test_readonly_evidence(self):
-        script=ROOT/"ours/scripts/export_board_evidence.js"
+        script=ROOT/"scripts/export_board_evidence.js"
         mock="""const fs=require('node:fs');
         const AsyncFunction=(async()=>{}).constructor;
         const object=data=>new Proxy({}, {get:(_,k)=>()=>data[k.replace('getState_','')]});
@@ -1095,7 +1161,7 @@ class Checks(unittest.TestCase):
         new AsyncFunction('eda',fs.readFileSync(process.argv[1],'utf8'))(eda)
           .then(r=>console.log(JSON.stringify({r,calls}))).catch(e=>console.log(JSON.stringify(e.message)));
         """
-        args=["node","-e",mock,str(ROOT/"ours/scripts/export_fab_assets.js")]
+        args=["node","-e",mock,str(ROOT/"scripts/export_fab_assets.js")]
         output=json.loads(subprocess.check_output(args))
         self.assertEqual(output["calls"],[["gerber"],["bom","csv"],["cpl","csv","mm"]])
         import base64
@@ -1200,19 +1266,23 @@ class Checks(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertEqual(verify.closed_gerber_outline(header + draws + b"M02*"), expected)
 
-    def test_external_ledger_inside_project(self):
-        project=self.root/"board.eprj3"
+    def test_library_evidence_outside_project(self):
+        project = self.root / "board.eprj3"
         project.mkdir()
-        ledger=project/"ledger.json"
-        ledger.write_text('{"entries":[]}')
-        res=self.cli("check-approval",False,project=project,stage=3,input_file=ledger,approvals=ledger)
-        self.assertIn("inside project",res["error"])
+        inside_bom = project / "bom.json"
+        inside_bom.write_text('{"U1":{}}', encoding="utf8")
+        outside_ev = self.data("ev.json", {})
+        res = self.cli("check-library", False, project=project, bom=inside_bom, evidence=outside_ev, phase="trial")
+        self.assertIn("inside project", res["error"])
 
-        file_project=self.data("single.eprj2",{})
-        sibling=file_project.with_name("approvals.json")
-        sibling.write_bytes(ledger.read_bytes())
-        res=self.cli("check-approval",False,project=file_project,stage=3,input_file=file_project,approvals=sibling)
-        self.assertIn("inside project",res["error"])
+        file_project = self.data("single.eprj2", {})
+        sibling_ev = file_project.with_name("evidence.json")
+        sibling_ev.write_text("{}", encoding="utf8")
+        outside_bom = self.root / "outside_bom" / "bom.json"
+        outside_bom.parent.mkdir()
+        outside_bom.write_text('{"U1":{}}', encoding="utf8")
+        res = self.cli("check-library", False, project=file_project, bom=outside_bom, evidence=sibling_ev, phase="trial")
+        self.assertIn("inside project", res["error"])
 
     def test_placement_constraints(self):
         constraints=dict(expected_stackup=[1,2],expected_copper_layers=2,allowed_sides=["top"])
@@ -1366,96 +1436,6 @@ class Checks(unittest.TestCase):
         self.assertEqual({i[0] for i in bad_res["constraint_issues"]},
                          {"trace_width_below_min","via_diameter_below_min","via_hole_below_min"})
 
-    def test_structured_repair_targets(self):
-        locks = {"api":"a"*40}
-        base = dict(approver="user",workflow="7step-v2",stage="6",kind="repair",project=str(self.root),
-                    input="project-sha256:"+"b"*64,at="2026-12-07T10:00:00Z",official=locks)
-        for quote,targets in (("确认局部返修 [U2]：把 U2 调整到板框中心",["u2"]),
-                              ("1. (Recommended) 确认局部返修 [U1、U2]: 调整位置",["u2","u1"])):
-            verify.validate_entry(dict(base,quote=quote,targets=targets),locks)
-        for text,targets in (("把 U2 调整到板框中心",["U2"]),("确认局部返修 [U2]：调整位置",["U2","outline"]),
-                             ("确认局部返修 [U2,outline]：调整位置",["U2"]),("确认局部返修 [U2,u2]：调整位置",["U2"]),
-                             ("确认局部返修 [U2]：调整位置",["U2","u2"]),("确认局部返修 [U2,]：调整位置",["U2"])):
-            with self.assertRaises(ValueError):
-                verify.validate_entry(dict(base,quote=text,targets=targets),locks)
-        for action in ("暂缓","确认收到","调整？","可以开始：布线","增加[R1]","修"):
-            with self.assertRaises(ValueError):
-                verify.validate_entry(dict(base,quote="确认局部返修 [U2]："+action,targets=["U2"]),locks)
-
-    def test_explicit_approver_and_repair_scope_cli(self):
-        project = self.data("board.eprj2", {})
-        start = dict(workflow="7step-v2", approver="user", project=str(project),
-                     official=verify.parse_lock((ROOT/"ours/official.lock").read_bytes()),
-                     input="project-sha256:"+hashlib.sha256(project.read_bytes()).hexdigest(),
-                     at="2026-01-01T00:00:00Z")
-        for stage in ("9", "6"):
-            start.update(stage=stage, quote=verify.STEPS[stage][1])
-            args = dict(project=project, stage=stage, input_file=project,
-                        approvals=self.data("ledger", {"entries":[start]}))
-            self.cli("check-approval", **args)
-            self.data("ledger", {"entries":[{k:v for k,v in start.items() if k!="approver"}]})
-            self.cli("check-approval", False, **args)
-        for targets, action, ok in (
-                (["U1"], "调整 U2 位置", False), (["U1","outline"], "移动 U1", True),
-                (["U1"], "不要修改 U1", False), (["U1"], "暂缓", False),
-                (["U1"], "补布 u1.2 未通网络", True), (["U1.1"], "连接 U1.2", False),
-                (["U1.1"], "修复 U1.1 未连焊盘", True), (["TP1"], "检查未灌区域", True),
-                (["TP1"], "尚未批准", False), (["U1"],"调整 ＲＮ１",False), (["U1"],"别移动 U1",False),
-                (["U1"],"修改板框",False), (["pour"],"重做铺铜",True), (["U1"],"铺铜",False), (["U1"],"将板框扩大",False)):
-            with self.subTest(action=action):
-                quote = "确认局部返修 ["+", ".join(targets)+"]："+action
-                repair = dict(start, kind="repair", targets=targets, quote=quote, at="2026-01-01T01:00:00Z")
-                self.data("ledger", {"entries":[start, repair]})
-                self.cli("check-approval", ok, repair_quote=quote, **args)
-
-    def test_delegation_file(self):
-        from datetime import datetime,timedelta,timezone
-        work=self.root/"work"
-        work.mkdir()
-        project=work/"board.eprj2"
-        project.write_bytes(b"board")
-        now=datetime.now(timezone.utc)
-        actor="delegate:review-1"
-        row=dict(workflow="7step-v2",stage="6",project=str(project),approver=actor,at=now.isoformat(),
-                 input="project-sha256:"+hashlib.sha256(b"board").hexdigest(),quote="可以开始：板框机械",
-                 official=verify.parse_lock((ROOT/"ours/official.lock").read_bytes()))
-        grant=dict(workflow="7step-v2",project=str(project),delegate=actor,allowed_stages=["6"],
-                   issued_at=(now-timedelta(hours=1)).isoformat(),expires_at=(now+timedelta(hours=1)).isoformat(),
-                   max_entries=1,quote="授权监管线程批准本阶段")
-        ledger=self.data("ledger",{"entries":[row]})
-        def check(ok,**opts):
-            return self.cli("check-approval",ok,project=project,stage=row["stage"],input_file=project,approvals=ledger,**opts)
-        def delegated(ok,**changes):
-            return check(ok,delegation_file=self.data("grant",dict(grant,**changes)))
-        self.assertEqual(delegated(True)["approver"],actor)
-        check(False)
-        check(False,delegation_file=ledger)
-        delegated(False,expires_at=(now+timedelta(days=2)).isoformat())
-        delegated(False,expires_at=(now-timedelta(minutes=1)).isoformat())
-        delegated(False,allowed_stages=["6","8"])
-        delegated(False,allowed_stages=["6","9"])
-        old = dict(row,at=(now-timedelta(days=2)).isoformat())
-        self.data("ledger",{"entries":[old,row]})
-        delegated(True)
-        expired=self.data("archived",dict(grant,issued_at=(now-timedelta(days=2,hours=1)).isoformat(),
-                                         expires_at=(now-timedelta(days=1,hours=23)).isoformat()))
-        quote="确认局部返修 [U1]：移动 U1"
-        project.write_bytes(b"updated board")
-        repair=dict(row,approver="user",kind="repair",targets=["U1"],quote=quote,
-                    input="project-sha256:"+hashlib.sha256(project.read_bytes()).hexdigest())
-        self.data("ledger",{"entries":[old,repair]})
-        check(False,repair_quote=quote)
-        self.assertEqual(check(True,repair_quote=quote,historical_delegation_file=expired)["approver"],"user")
-        check(False,historical_delegation_file=expired)
-        project.write_bytes(b"board")
-        self.data("ledger",{"entries":[old]})
-        check(False,delegation_file=expired)
-        self.data("ledger",{"entries":[row,row]})
-        delegated(False)
-        row.update(stage="9",quote="可以开始：投板资料")
-        self.data("ledger",{"entries":[row]})
-        delegated(False)
-
     def test_custom_cpl_and_trailing_comma(self):
         cpl='位号,Custom,Layer,Rotation,Mid X,Mid Y\nwrong,"J1,",top,0,0,0\nwrong,U1,top,0,0,0\n'
         result=verify.placement_export(cpl,{"J1"},{"ref":"Custom"})
@@ -1546,14 +1526,9 @@ class Checks(unittest.TestCase):
         self.assertEqual({p.name for p in out.iterdir()},{"slices.pdf","slices_manifest.json","layout_rules.json","pin_truth.json"})
 
     def _stage4_subskill_evidence(self):
-        locks = verify.parse_lock((ROOT / "ours/official.lock").read_bytes())
         skill_md = (OFFICIAL / "easyeda-enhanced-schematic-skill/SKILL.md").resolve()
-        meta, _ = verify.parse_skill_frontmatter(skill_md.read_bytes())
         return {
             "path": str(skill_md),
-            "version": meta["version"],
-            "sha256": hashlib.sha256(skill_md.read_bytes()).hexdigest(),
-            "commit": locks["easyeda-enhanced-schematic-skill"],
             "execution": {
                 "channel": "cli-invoke",
                 "fanout_offset_units": 10,
@@ -1564,79 +1539,31 @@ class Checks(unittest.TestCase):
         }
 
     def test_stage4_and_stage5_subskill_gate(self):
-        project = self.data("hub.eprj2", {"sheet": "P1"})
-        freeze = self.data("freeze.json", {"U1": {"nets": {"1": "DM4"}}})
-        digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
-        locks = verify.parse_lock((ROOT / "ours/official.lock").read_bytes())
-        partial_official = {k: locks[k] for k in ("easyeda-api-skill", "easyeda-cli-skill", "easyeda-client-cli")}
-        inputs = f"project-sha256:{digest(project)};sha256:{digest(freeze)}"
-        sub_ev = self._stage4_subskill_evidence()
+        good_sch, _ = self._build_multiport_controller_fixture()
+        sch_path = self.data("sch_gate.json", good_sch)
 
-        # Exact multiport controller regression: stage 4 entry without easyeda-enhanced-schematic-skill in official.
-        skipped_official = dict(
-            stage="4", workflow="7step-v2", approver="user", at="2026-12-15T12:43:23+08:00",
-            project=str(project), official=partial_official, input=inputs,
-            quote="确认库冻结清单，可以开始：原理图绘制",
-        )
-        res = self.cli("check-approval", False, stage="4", project=project, input_file=freeze,
-                       approvals=self.data("ledger_skip.json", {"entries": [skipped_official]}))
-        self.assertIn("stage_4_missing_official_subskill: easyeda-enhanced-schematic-skill", res["error"])
-
-        # Locked in official, but SKILL.md was not loaded / no subskill execution evidence recorded.
-        with_lock_only = dict(skipped_official, official=dict(
-            partial_official, **{"easyeda-enhanced-schematic-skill": locks["easyeda-enhanced-schematic-skill"]}
-        ))
-        res = self.cli("check-approval", False, stage="4", project=project, input_file=freeze,
-                       approvals=self.data("ledger_no_ev.json", {"entries": [with_lock_only]}))
-        self.assertIn("stage_4_subskill_evidence_required", res["error"])
-
-        # Missing official sub-skill directory on disk blocks writing immediately.
+        # Missing official sub-skill directory on disk blocks check-schematic immediately.
         empty_official = self.root / "empty_official"
         empty_official.mkdir()
-        res = self.cli("check-approval", False, stage="4", project=project, input_file=freeze,
-                       official_dir=empty_official,
-                       approvals=self.data("ledger_no_dir.json", {"entries": [with_lock_only]}))
-        self.assertIn("missing_locked_subskill_dir", res["error"])
+        res = self.cli("check-schematic", False, schematic=sch_path, official_dir=empty_official)
+        self.assertIn("missing_official_subskill_dir", res["error"])
 
-        # Wrong version, wrong path, wrong sha256, or wrong fanout offset (e.g. 85) are all blocked.
-        for field, bad_val, expected_err in (
-            ("version", "0.9.0", "stage_4_subskill_version_mismatch"),
-            ("path", str(self.root / "wrong_SKILL.md"), "stage_4_subskill_path_mismatch"),
-            ("sha256", "0" * 64, "stage_4_subskill_sha256_mismatch"),
-        ):
-            tampered = dict(sub_ev, **{field: bad_val})
-            row = dict(with_lock_only, subskills={"easyeda-enhanced-schematic-skill": tampered})
-            res = self.cli("check-approval", False, stage="4", project=project, input_file=freeze,
-                           approvals=self.data(f"ledger_{field}.json", {"entries": [row]}))
-            self.assertIn(expected_err, res["error"])
+        # Present official sub-skill passes without requiring version/commit/sha256 lock boilerplate.
+        plain_sch = dict(good_sch)
+        plain_sch.pop("subskill")
+        ok_plain = self.cli("check-schematic", True, schematic=self.data("plain_sch.json", plain_sch))
+        self.assertEqual(ok_plain["verified_subskill"]["skill"], "easyeda-enhanced-schematic-skill")
 
-        bad_exec = dict(sub_ev, execution=dict(sub_ev["execution"], fanout_offset_units=85))
-        row_bad_exec = dict(with_lock_only, subskills={"easyeda-enhanced-schematic-skill": bad_exec})
-        res = self.cli("check-approval", False, stage="4", project=project, input_file=freeze,
-                       approvals=self.data("ledger_bad_offset.json", {"entries": [row_bad_exec]}))
-        self.assertIn("stage_4_subskill_offset_must_be_10", res["error"])
+        # If explicit execution metadata is supplied with wrong offset or old NetPort-only policy, it is rejected.
+        bad_offset = dict(good_sch, subskill=dict(self._stage4_subskill_evidence(),
+                          execution=dict(self._stage4_subskill_evidence()["execution"], fanout_offset_units=85)))
+        res_off = self.cli("check-schematic", False, schematic=self.data("bad_off.json", bad_offset))
+        self.assertEqual(res_off["issues"][0][0], "subskill_gate_failed")
 
-        # Valid Stage 4 approval with inline subskills record and external --subskill-evidence.
-        good_row = dict(with_lock_only, subskills={"easyeda-enhanced-schematic-skill": sub_ev})
-        ev_file = self.data("subskill_ev.json", {"easyeda-enhanced-schematic-skill": sub_ev})
-        ok_res = self.cli("check-approval", True, stage="4", project=project, input_file=freeze,
-                          subskill_evidence=ev_file,
-                          approvals=self.data("ledger_ok4.json", {"entries": [good_row]}))
-        self.assertEqual(ok_res["verified_subskills"]["easyeda-enhanced-schematic-skill"]["version"], "1.2.0")
-        self.assertEqual(ok_res["verified_inputs"]["subskill-evidence"]["sha256"], digest(ev_file))
-
-        # Stage 5 requires easyeda-schematic-review-skill in official.
-        stage5_bad = dict(skipped_official, stage="5", quote="确认第 4 步自检通过，可以开始：原理图审查")
-        res5_bad = self.cli("check-approval", False, stage="5", project=project, input_file=freeze,
-                            approvals=self.data("ledger_bad5.json", {"entries": [stage5_bad]}))
-        self.assertIn("stage_5_missing_official_subskill: easyeda-schematic-review-skill", res5_bad["error"])
-        stage5_ok = dict(stage5_bad, official=dict(
-            partial_official, **{"easyeda-schematic-review-skill": locks["easyeda-schematic-review-skill"]}
-        ))
-        res5_ok = self.cli("check-approval", True, stage="5", project=project, input_file=freeze,
-                           approvals=self.data("ledger_ok5.json", {"entries": [stage5_ok]}))
-        self.assertEqual(res5_ok["verified_subskills"]["easyeda-schematic-review-skill"]["skill"],
-                         "easyeda-schematic-review-skill")
+        bad_sig = dict(good_sch, subskill=dict(self._stage4_subskill_evidence(),
+                       execution=dict(self._stage4_subskill_evidence()["execution"], signal_symbol="NetPort")))
+        res_sig = self.cli("check-schematic", False, schematic=self.data("bad_sig.json", bad_sig))
+        self.assertEqual(res_sig["issues"][0][0], "subskill_gate_failed")
 
     def _build_multiport_controller_fixture(self, *, stub_u1_left=10, stub_u1_right=10, stub_usba=10, bare_labels=False):
         components = []
@@ -1883,11 +1810,11 @@ class Checks(unittest.TestCase):
         waived_res = self.cli("check-schematic", True, schematic=self.data("waived_sch.json", waived_sch))
         self.assertEqual(waived_res["warnings"][0][0], "fanout_length_waived")
 
-        # 4. Direction, symbol type, text collision, skipped subskill, and netlist mismatch checks.
-        no_sub = dict(good_sch)
-        no_sub.pop("subskill")
-        no_sub_res = self.cli("check-schematic", False, schematic=self.data("no_sub.json", no_sub))
-        self.assertEqual(no_sub_res["issues"][0][0], "subskill_gate_failed")
+        # 4. Direction, symbol type, text collision, missing official skill, and netlist mismatch checks.
+        empty_off = self.root / "missing_off"
+        empty_off.mkdir()
+        no_off_res = self.cli("check-schematic", False, schematic=self.data("no_off.json", good_sch), official_dir=empty_off)
+        self.assertIn("missing_official_subskill_dir", no_off_res["error"])
 
         wrong_dir = json.loads(json.dumps(good_sch))
         for w in wrong_dir["wires"]:
@@ -1923,7 +1850,7 @@ class Checks(unittest.TestCase):
         self.assertIn("netlist_pin_mismatch", {r[0] for r in nl_res["issues"]})
 
     def test_export_schematic_evidence_js(self):
-        script = ROOT / "ours/scripts/export_schematic_evidence.js"
+        script = ROOT / "scripts/export_schematic_evidence.js"
         mock = """const fs = require('node:fs');
         const AsyncFunction = (async () => {}).constructor;
         const obj = data => new Proxy({}, { get: (_, k) => k in data ? data[k] : () => data[k.replace('getState_', '')] });
@@ -1944,8 +1871,7 @@ class Checks(unittest.TestCase):
         const gnd3 = obj({ PrimitiveId: 'sg3', ComponentType: 'netflag', Designator: null, Net: 'GND', Symbol: { name: 'Ground-GND' }, X: 310, Y: 800, Rotation: 90 });
         const wj1 = obj({ PrimitiveId: 'wj1', Net: '5V', Line: [300, 780, 310, 780] });
         const wj2 = obj({ PrimitiveId: 'wj2', Net: 'GND', Line: [300, 800, 310, 800] });
-        const port1 = obj({ PrimitiveId: 'sp1', ComponentType: 'netlabel', Designator: null, Net: 'SIG', Symbol: { name: 'NetLabel' }, X: 540, Y: 800, Rotation: 180 });
-        const port2 = obj({ PrimitiveId: 'sp2', ComponentType: 'netlabel', Designator: null, Net: 'SIG', Symbol: { name: 'NetLabel' }, X: 390, Y: 800, Rotation: 180 });
+        const sheet = obj({ PrimitiveId: 'sheet1', ComponentType: 'sheet', Designator: null, X: 0, Y: 0, Rotation: 0 });
         const gnd = obj({ PrimitiveId: 'sg1', ComponentType: 'netflag', Designator: null, Net: 'GND', Symbol: { name: 'Ground-GND' }, X: 680, Y: 800, Rotation: 90 });
         const gnd2 = obj({ PrimitiveId: 'sg2', ComponentType: 'netflag', Designator: null, Net: 'GND', Symbol: { name: 'Ground-GND' }, X: 470, Y: 780, Rotation: 90 });
         const pwr = obj({ PrimitiveId: 'sv1', ComponentType: 'netflag', Designator: null, Net: '5V', Symbol: { name: 'Power-VCC' }, X: 470, Y: 800, Rotation: 270 });
@@ -1956,6 +1882,11 @@ class Checks(unittest.TestCase):
         const w3 = obj({ PrimitiveId: 'w3', Net: 'SIG', Line: [400, 800, 390, 800] });
         const w4 = obj({ PrimitiveId: 'w4', Net: '5V', Line: [460, 800, 470, 800] });
         const w6 = obj({ PrimitiveId: 'w6', Net: 'GND', Line: [460, 780, 470, 780] });
+        // Real SDK createNetLabel / addNetLabel attributes: wire-bound 'Name' at midpoint with rotation=0 + floating '_NETLABEL_'
+        const nl1 = obj({ PrimitiveId: 'nl1', ParentPrimitiveId: 'w1', Key: 'Name', Value: 'SIG', ValueVisible: true, X: 545, Y: 800, Rotation: 0, FontSize: 8 });
+        const nl2 = obj({ PrimitiveId: 'nl2', ParentPrimitiveId: '', Key: '_NETLABEL_', Value: 'SIG', ValueVisible: true, X: 390, Y: 800, Rotation: 0, FontSize: 8 });
+        // Wire w2 has a NetFlag sg1, so a wire 'NET' attribute on w2 must NOT create a duplicate netlabel symbol:
+        const w2NetAttr = obj({ PrimitiveId: 'wn2', ParentPrimitiveId: 'w2', Key: 'NET', Value: 'GND', ValueVisible: false, X: 675, Y: 800, Rotation: 0, FontSize: 8 });
         const netlist = {
           version: '2.0.0',
           components: {
@@ -1964,29 +1895,50 @@ class Checks(unittest.TestCase):
             gj: { props: { Designator: 'J1' }, pinInfoMap: { '1': { number: '1', net: '5V' }, '2': { number: '2', net: 'GND' } } }
           }
         };
+        const bboxes = {
+          sheet1: { minX: 0, minY: 0, maxX: 1170, maxY: 850 },
+          cj1: { minX: 260, minY: 770, maxX: 300, maxY: 810 },
+          nl1: { minX: 526, minY: 796, maxX: 540, maxY: 804 },
+        };
         const eda = {
           dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: 'page1', documentType: 1 }) },
           dmt_Project: { getCurrentProjectInfo: async () => ({ uuid: 'proj1', friendlyName: 'Demo' }) },
-          sch_Primitive: { getPrimitivesBBox: async ([id]) => id === 'cj1' ? ({ minX: 260, minY: 770, maxX: 300, maxY: 810 }) : null },
+          sch_Primitive: { getPrimitivesBBox: async ([id]) => bboxes[id] || null },
           sch_PrimitiveComponent: {
-            getAll: async () => [u1, u2, j1, port1, port2, gnd, gnd2, gnd3, pwr, pwr2, pwr3],
+            getAll: async () => [sheet, u1, u2, j1, gnd, gnd2, gnd3, pwr, pwr2, pwr3],
             getAllPinsByPrimitiveId: async id => id === 'c1' ? [p1, p2, p5] : (id === 'c2' ? [p3, p4, p6] : [jp1, jp2])
           },
           sch_PrimitiveWire: { getAll: async () => [w1, w2, w5, w3, w4, w6, wj1, wj2] },
           sch_PrimitiveText: { getAll: async () => [] },
-          sch_PrimitiveAttribute: { getAll: async () => [] },
+          sch_PrimitiveAttribute: { getAll: async () => [nl1, nl2, w2NetAttr] },
           sch_PrimitiveRectangle: { getAll: async () => [] },
           sch_Netlist: { getNetlist: async () => JSON.stringify(netlist) },
-          sch_Drc: { check: async () => [] }
+          sch_Drc: { check: async () => [{ type: 'warn', rule: 'ATTRMATCHCODE', primitives: [{ primitiveId: 'cj1' }] }] }
         };
         new AsyncFunction('eda', fs.readFileSync(process.argv[1], 'utf8'))(eda).then(v => console.log(JSON.stringify(v)));
         """
         exported = json.loads(subprocess.check_output(["node", "-e", mock, str(script)], text=True))
         self.assertEqual([p["rotation"] for p in exported["components"][0]["pins"]], [180, 0, 0])
         self.assertEqual([p["rotation"] for p in exported["components"][2]["pins"]], [0, 0])
+        exported_nls = [s for s in exported["net_symbols"] if s["kind"] == "netlabel"]
+        self.assertEqual([(s["id"], s["x"], s["y"], s["rotation"]) for s in exported_nls],
+                         [("nl1", 540, 800, 0), ("nl2", 390, 800, 0)])
         exported["subskill"] = self._stage4_subskill_evidence()
         res = self.cli("check-schematic", True, schematic=self.data("exported_sch.json", exported))
         self.assertTrue(res["ok"])
+        self.assertEqual(res["warnings"], [["native_erc_warning", "ATTRMATCHCODE", 1]])
+
+        # Electrical ERC warning or any ERC error MUST still hard-fail check-schematic:
+        elec_warn = json.loads(json.dumps(exported))
+        elec_warn["erc"] = [{"type": "warn", "rule": "UNCONNECTED", "primitives": []}]
+        res_ew = self.cli("check-schematic", False, schematic=self.data("erc_elec_warn.json", elec_warn))
+        self.assertIn(["native_erc_failed", 1], res_ew["issues"])
+
+        # Component placed outside sheet_bbox MUST fail check-schematic:
+        out_frame = json.loads(json.dumps(exported))
+        out_frame["components"][2]["bbox"] = {"min_x": 260, "min_y": -50, "max_x": 300, "max_y": -10}
+        res_of = self.cli("check-schematic", False, schematic=self.data("out_frame.json", out_frame))
+        self.assertIn(["component_outside_sheet_frame", "J1"], res_of["issues"])
 
     def _scope_sheet(self, page_b, kind):
         def pin(ref, number, x, y, rot, page):
@@ -2045,14 +1997,18 @@ class Repository(unittest.TestCase):
                         if "://" not in href:
                             self.assertTrue((md.parent/href.split("#")[0]).exists(),(md,href))
         self.assertEqual(skill_files,[ROOT/"SKILL.md"])
+        skill_md_text = (ROOT/"SKILL.md").read_text(encoding="utf8")
+        self.assertNotIn("复用成熟模块时查", skill_md_text)
+        self.assertIn("开工前必读", skill_md_text)
+        self.assertIn("references/reuse.md", skill_md_text)
         spec=importlib.util.spec_from_file_location("verify",SCRIPT)
         mod=importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         self.assertEqual(list(mod.STEPS),list("3456789"))
         for stage,(name,quote,close) in mod.STEPS.items():
-            for path in [ROOT/"SKILL.md",ROOT/"ours/review.md"]:
+            for path in [ROOT/"SKILL.md",ROOT/"references/review.md"]:
                 self.assertIn(f"| {stage} | {name} | {quote} | {close} |",path.read_text(encoding="utf8"))
-            details=ROOT/"ours"/("schematic-and-lib.md" if int(stage)<6 else "layout-steps.md")
+            details=ROOT/"references"/{"3":"library.md","4":"schematic.md","5":"schematic.md","9":"fabrication.md"}.get(stage,"layout.md")
             section=details.read_text(encoding="utf8").split(f"## 第 {stage} 步 · {name}")[1].split("\n## ")[0]
             for token in [quote,*close.split(" / ")]:
                 self.assertIn(token,section)
@@ -2079,13 +2035,16 @@ class Repository(unittest.TestCase):
             with patch.object(os,"scandir",side_effect=PermissionError("denied")):
                 self.assertEqual(blocked(base/"report.json"),"denied")
 
-    def test_empty_ledger_template(self):
-        self.assertEqual(json.loads((ROOT/"ours/approvals.json").read_bytes()), {"entries":[]})
+    def test_no_lock_or_ledger_files(self):
+        for name in ("official.lock", "approvals.json"):
+            self.assertFalse(list(ROOT.rglob(name)))
+        self.assertFalse((ROOT / "ours").exists())
 
     def test_no_sample_board_leakage(self):
         # Assemble identifiers at runtime to scan this source and its bytecode too.
         fragments = [(b"sm",b"64"), (b"sm",b"_car"), (b"smart",b"media"),
-                     (b"k9s",b"1208"), (b"k9f",b"1208"), (b"usb",b"2240"), (b"usb",b"2440"), (b"sl2",b"1a"), (b"sl2",b".1a")]
+                     (b"k9s",b"1208"), (b"k9f",b"1208"), (b"usb",b"2240"), (b"usb",b"2440"),
+                     (b"sl2",b"1a"), (b"sl2",b".1a"), (b"sht",b"40"), (b"stm32",b"g030"), (b"clima",b"-r1")]
         pattern = re.compile(b"|".join(a+b for a,b in fragments),re.I)
         for base,dirs,files in os.walk(ROOT):
             if Path(base)==ROOT:
@@ -2094,53 +2053,34 @@ class Repository(unittest.TestCase):
                 path=Path(base)/name
                 self.assertIsNone(pattern.search(path.read_bytes()),str(path))
 
-    def git(self,name,*args):
-        return subprocess.check_output(["git","--no-optional-locks","-C",str(OFFICIAL/name),*args],
-                                       text=True).rstrip()
-
     def test_sync_official_check(self):
-        run = subprocess.run([sys.executable, str(ROOT/"ours/scripts/sync_official.py"), "--check"],
+        run = subprocess.run([sys.executable, str(ROOT/"scripts/sync_official.py"), "--check"],
                              capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         report = json.loads(run.stdout)
         self.assertIs(report["ok"], True)
         self.assertEqual(len(report["repositories"]), 10)
 
-    def test_official_heads(self):
-        locks=verify.parse_lock((ROOT/"ours/official.lock").read_bytes())
-        repos={p.name for p in OFFICIAL.iterdir() if (p/".git").exists()}
-        self.assertEqual(len(locks),10)
-        self.assertEqual(repos,set(locks))
-        for name,commit in locks.items():
-            with self.subTest(repository=name):
-                self.assertEqual(self.git(name,"rev-parse","HEAD"),commit)
-
-    def test_official_clean(self):
-        locks=verify.parse_lock((ROOT/"ours/official.lock").read_bytes())
-        for name in locks:
-            with self.subTest(repository=name):
-                dirty=self.git(name,"status","--porcelain")
-                self.assertFalse(dirty,f"official/{name}:\n{dirty}")
-
     def test_all_official_subskills_referenced(self):
-        locks = verify.parse_lock((ROOT / "ours/official.lock").read_bytes())
-        self.assertEqual(set(locks), set(verify.OFFICIAL_SUBSKILL_ENTRIES))
+        self.assertEqual(len(verify.OFFICIAL_SUBSKILL_ENTRIES), 10)
         docs_text = "\n".join(
             p.read_text(encoding="utf8")
             for p in [
                 ROOT / "SKILL.md",
-                ROOT / "ours/ecosystem-tools.md",
-                ROOT / "ours/schematic-and-lib.md",
-                ROOT / "ours/layout-steps.md",
-                ROOT / "ours/review.md",
-                ROOT / "reuse/module-reuse.md",
+                ROOT / "references/ecosystem.md",
+                ROOT / "references/library.md",
+                ROOT / "references/fabrication.md",
+                ROOT / "references/schematic.md",
+                ROOT / "references/layout.md",
+                ROOT / "references/review.md",
+                ROOT / "references/reuse.md",
             ]
         )
-        ecosystem_text = (ROOT / "ours/ecosystem-tools.md").read_text(encoding="utf8")
+        ecosystem_text = (ROOT / "references/ecosystem.md").read_text(encoding="utf8")
         for repo, entry_rel in verify.OFFICIAL_SUBSKILL_ENTRIES.items():
             with self.subTest(subskill=repo):
                 expected_ref = f".pcb-plus-official/{repo}/{entry_rel}"
                 self.assertIn(repo, ecosystem_text)
                 self.assertIn(expected_ref, docs_text)
                 target = OFFICIAL / repo / entry_rel
-                self.assertTrue(target.is_file(), str(target))
+                self.assertTrue(target.is_file() and target.stat().st_size > 0, str(target))

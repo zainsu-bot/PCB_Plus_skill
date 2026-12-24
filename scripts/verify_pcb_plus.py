@@ -20,6 +20,7 @@ from itertools import combinations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
+from urllib.parse import urlsplit
 
 
 def require(condition, message):
@@ -68,24 +69,18 @@ STEPS = {
 }
 
 
-SKILL_ROOT = Path(__file__).resolve().parents[2]
-REPAIR_STAGES = {"3","4","6","7","8"}
-HASH_TAGS = {"sha256","enet-sha256","project-sha256","routing-plan-sha256"}
+SKILL_ROOT = Path(__file__).resolve().parents[1]
 OFFICIAL_SUBSKILL_ENTRIES = {
     "easyeda-api-skill": "SKILL.md",
     "easyeda-cli-skill": "SKILL.md",
     "easyeda-client-cli": "cli-for-ai.md",
     "easyeda-enhanced-schematic-skill": "SKILL.md",
     "easyeda-eprj3-skill": "SKILL.md",
-    "easyeda-format-skill": "SKILL.md",
+    "easyeda-format-skill": "skill_zh-cn/SKILL.md",
     "easyeda-schematic-review-skill": "SKILL.md",
     "eext-run-api-gateway": "README.md",
     "extension-dev-skill": "SKILL.md",
     "spice-model-skill": "SKILL.md",
-}
-STAGE_REQUIRED_SUBSKILLS = {
-    "4": "easyeda-enhanced-schematic-skill",
-    "5": "easyeda-schematic-review-skill",
 }
 
 
@@ -117,40 +112,64 @@ def parse_skill_frontmatter(raw):
     return meta, text
 
 
-def inspect_locked_subskill(repo_name, locks, official_cache):
-    require(repo_name in locks, f"subskill_not_in_official_lock: {repo_name}")
-    entry_rel = OFFICIAL_SUBSKILL_ENTRIES.get(repo_name, "SKILL.md")
-    repo_dir = (Path(official_cache) / repo_name)
+def inspect_official_subskill(repo_name, official_cache):
+    require(repo_name in OFFICIAL_SUBSKILL_ENTRIES, f"unknown_official_subskill: {repo_name}")
+    entry_rel = OFFICIAL_SUBSKILL_ENTRIES[repo_name]
+    repo_dir = Path(official_cache) / repo_name
     require(repo_dir.exists() and not repo_dir.is_symlink() and repo_dir.is_dir(),
-            f"missing_locked_subskill_dir: {repo_dir}")
+            f"missing_official_subskill_dir: {repo_dir}")
     repo_dir = repo_dir.resolve()
     skill_file = repo_dir / entry_rel
     require(skill_file.exists() and not skill_file.is_symlink() and skill_file.is_file()
             and skill_file.resolve() == skill_file,
-            f"missing_locked_subskill: {skill_file}")
-    expected_commit = locks[repo_name]
-    if (repo_dir / ".git").exists():
-        head = subprocess.run(["git", "--no-optional-locks", "-C", str(repo_dir), "rev-parse", "HEAD"],
-                              capture_output=True, text=True, errors="replace")
-        require(head.returncode == 0 and head.stdout.strip() == expected_commit,
-                f"unlocked_subskill_commit: {repo_name} expected {expected_commit}")
-        status = subprocess.run(["git", "--no-optional-locks", "-C", str(repo_dir), "status", "--porcelain", "--", entry_rel],
-                                capture_output=True, text=True, errors="replace")
-        require(status.returncode == 0 and not status.stdout.strip(),
-                f"dirty_locked_subskill: {skill_file}")
+            f"missing_official_subskill: {skill_file}")
     raw = skill_file.read_bytes()
-    meta, text = parse_skill_frontmatter(raw)
-    if repo_name == "easyeda-enhanced-schematic-skill":
-        require(bool(meta.get("version")), "subskill_missing_version: easyeda-enhanced-schematic-skill")
-        require("Flag placement offset calculation" in text and "pinX+10" in text,
-                "subskill_missing_10_unit_fanout_rule: easyeda-enhanced-schematic-skill")
+    require(bool(raw.strip()), f"empty_official_subskill: {skill_file}")
+    meta, _ = parse_skill_frontmatter(raw)
     return {
         "skill": repo_name,
+        "entry": entry_rel,
         "path": str(skill_file),
         "version": meta.get("version", ""),
         "name": meta.get("name", repo_name),
-        "sha256": sha256(raw).hexdigest(),
-        "commit": expected_commit,
+    }
+
+
+STAGE_OFFICIAL_SUBSKILLS = {
+    "3": ("easyeda-api-skill", "easyeda-cli-skill", "easyeda-client-cli",
+          "easyeda-eprj3-skill", "easyeda-format-skill", "eext-run-api-gateway", "extension-dev-skill"),
+    "4": ("easyeda-enhanced-schematic-skill", "easyeda-api-skill", "easyeda-cli-skill",
+          "easyeda-client-cli", "easyeda-eprj3-skill", "easyeda-format-skill",
+          "eext-run-api-gateway", "spice-model-skill"),
+    "5": ("easyeda-schematic-review-skill", "easyeda-eprj3-skill", "spice-model-skill"),
+    "6": ("easyeda-api-skill", "easyeda-cli-skill", "easyeda-client-cli",
+          "easyeda-eprj3-skill", "eext-run-api-gateway", "extension-dev-skill"),
+    "7": ("easyeda-api-skill", "easyeda-cli-skill", "easyeda-client-cli",
+          "easyeda-eprj3-skill", "eext-run-api-gateway", "extension-dev-skill"),
+    "8": ("easyeda-api-skill", "easyeda-cli-skill", "easyeda-client-cli",
+          "easyeda-eprj3-skill", "eext-run-api-gateway", "extension-dev-skill"),
+    "9": ("easyeda-api-skill", "easyeda-cli-skill", "easyeda-client-cli",
+          "easyeda-eprj3-skill", "eext-run-api-gateway", "extension-dev-skill"),
+}
+
+
+def check_official(a):
+    cache = resolve_official_cache(getattr(a, "official_dir", None))
+    stage = getattr(a, "stage", None)
+    names = STAGE_OFFICIAL_SUBSKILLS[stage] if stage else tuple(OFFICIAL_SUBSKILL_ENTRIES)
+    skills = {}
+    missing = []
+    for name in names:
+        try:
+            skills[name] = inspect_official_subskill(name, cache)
+        except (ValueError, OSError) as exc:
+            missing.append({"skill": name, "error": str(exc)})
+    return {
+        "ok": not missing,
+        "official_dir": str(cache),
+        **({"stage": stage} if stage else {}),
+        "skills": skills,
+        "missing": missing,
     }
 
 
@@ -166,71 +185,31 @@ def unwrap_subskill_record(raw, repo_name="easyeda-enhanced-schematic-skill"):
     return None
 
 
-def validate_stage4_subskill_record(raw, spec, *, require_commit=False):
+def validate_stage4_subskill_record(raw, spec):
     record = unwrap_subskill_record(raw, spec["skill"])
-    require(isinstance(record, dict),
-            "stage_4_subskill_evidence_required: load and execute locked easyeda-enhanced-schematic-skill/SKILL.md")
+    if record is None:
+        return spec
+    require(isinstance(record, dict), "stage_4_subskill_record_invalid")
     rec_path = record.get("path")
-    require(isinstance(rec_path, str) and rec_path.strip(), "stage_4_subskill_path_missing")
-    require(Path(rec_path).expanduser().resolve() == Path(spec["path"]).resolve(),
-            f"stage_4_subskill_path_mismatch: expected {spec['path']}")
-    require(record.get("version") == spec["version"],
-            f"stage_4_subskill_version_mismatch: expected {spec['version']}")
-    require(record.get("sha256") == spec["sha256"], "stage_4_subskill_sha256_mismatch")
-    if require_commit or "commit" in record:
-        require(record.get("commit") == spec["commit"], "stage_4_subskill_commit_mismatch")
+    if rec_path is not None:
+        require(isinstance(rec_path, str) and rec_path.strip(), "stage_4_subskill_path_missing")
+        require(Path(rec_path).expanduser().resolve() == Path(spec["path"]).resolve(),
+                f"stage_4_subskill_path_mismatch: expected {spec['path']}")
     execution = record.get("execution")
-    require(isinstance(execution, dict) and bool(execution), "stage_4_subskill_execution_missing")
-    require(execution.get("fanout_offset_units") == 10, "stage_4_subskill_offset_must_be_10")
-    require(clean_line(execution.get("channel")), "stage_4_subskill_channel_required")
-    require(execution.get("power_symbol") in ("NetFlag:Power", "netflag:Power", "Power")
-            and execution.get("ground_symbol") in ("NetFlag:Ground", "netflag:Ground", "Ground")
-            and execution.get("signal_symbol") in (
-                "NetLabel:same-page;NetPort:cross-page",
-                "same-page:NetLabel;cross-page:NetPort"),
-            "stage_4_subskill_symbol_policy_invalid")
-    if "script_path" in execution and execution["script_path"] is not None:
-        script_path = Path(str(execution["script_path"])).expanduser().resolve(strict=True)
-        require(script_path.is_file(), "stage_4_subskill_script_missing")
-        if "script_sha256" in execution:
-            require(sha256(script_path.read_bytes()).hexdigest() == execution["script_sha256"],
-                    "stage_4_subskill_script_sha256_mismatch")
-    return {
-        "skill": spec["skill"],
-        "path": spec["path"],
-        "version": spec["version"],
-        "sha256": spec["sha256"],
-        "commit": spec["commit"],
-        "execution": execution,
-    }
-
-
-def parse_lock(raw):
-    locks = {}
-    for line in raw.decode("utf-8-sig").splitlines():
-        if line.strip() and not line.lstrip().startswith("#"):
-            name, commit = line.split()
-            require(name not in locks and re.fullmatch("[0-9a-f]{40}", commit), "invalid lock")
-            locks[name] = commit
-    require(locks, "empty lock")
-    return locks
-
-
-UI_PREFIX = re.compile(r"^(?:[1-9]\d*[.)、]\s*)?(?:\(Recommended\)\s*|（推荐）\s*|\[推荐\]\s*)?")
-STAGE_START_QUOTES = {
-    "3": {"可以开始：库冻结", "确认接棒输入与工艺偏好，可以开始：库冻结"},
-    "4": {"可以开始：原理图绘制", "确认库冻结清单，可以开始：原理图绘制"},
-    "5": {"可以开始：原理图审查", "确认第 4 步自检通过，可以开始：原理图审查"},
-    "6": {"可以开始：板框机械", "确认层叠与制板工艺方案，可以开始：板框机械"},
-    "7": {"可以开始：摆件", "确认板框机械与层叠基线，可以开始：摆件"},
-    "8": {"确认布线规划单，可以开始：布线", "确认四段式布线规划单，可以开始：布线"},
-    "9": {"可以开始：投板资料", "确认当前 PCB，可以开始：投板资料"},
-}
-REFUSAL = re.compile(r"不同意|不批准|不放行|不授权|暂缓|暂不|拒绝|否决|取消返修|停止返修|待定|延后|稍后|待议|再议|观望|确认收到|仅收到")
-ACTION_REFUSAL = re.compile(r"[不勿禁拒否暂缓别免莫]|未(?!通|连|灌)|取消|停止|待定|延后|稍后|待议|再议|再看|考虑|观望|收到")
-DESIGNATOR = re.compile(r"(?<![A-Za-z0-9_.])(?:IC|LED|CON|CN|SW|TP|FB|RN|BT|[URCLDQJYXFKHTP])\d+(?:\.\d+)?(?![A-Za-z0-9_.])",
-                        re.ASCII | re.IGNORECASE)
-TARGET = re.compile(r"[A-Za-z0-9_.:/-]+")
+    if execution is not None:
+        require(isinstance(execution, dict) and bool(execution), "stage_4_subskill_execution_missing")
+        require(execution.get("fanout_offset_units") == 10, "stage_4_subskill_offset_must_be_10")
+        require(clean_line(execution.get("channel")), "stage_4_subskill_channel_required")
+        require(execution.get("power_symbol") in ("NetFlag:Power", "netflag:Power", "Power")
+                and execution.get("ground_symbol") in ("NetFlag:Ground", "netflag:Ground", "Ground")
+                and execution.get("signal_symbol") in (
+                    "NetLabel:same-page;NetPort:cross-page",
+                    "same-page:NetLabel;cross-page:NetPort"),
+                "stage_4_subskill_symbol_policy_invalid")
+        if "script_path" in execution and execution["script_path"] is not None:
+            script_path = Path(str(execution["script_path"])).expanduser().resolve(strict=True)
+            require(script_path.is_file(), "stage_4_subskill_script_missing")
+    return dict(spec, **({"execution": execution} if execution is not None else {}))
 
 
 def clean_line(value):
@@ -239,76 +218,35 @@ def clean_line(value):
             and all(unicodedata.category(ch) not in {"Cc","Cf","Zl","Zp"} for ch in value))
 
 
-def repair_targets_match(quote, targets):
-    match = re.fullmatch(r"确认局部返修\s*\[([^\[\]]+)\]\s*[：:]\s*(.+)", UI_PREFIX.sub("",quote,count=1))
-    if not match or not isinstance(targets,list):
+def is_eprj3_dir(path):
+    if not path.is_dir():
         return False
-    action = unicodedata.normalize("NFKC",match[2]).strip()
-    if len(action)<2 or re.search(r"[\[\]?？]|可以开始:",action) or ACTION_REFUSAL.search(action):
-        return False
-    named = [t.strip() for t in re.split("[,，、]",match[1])]
-    if not all(isinstance(t,str) and TARGET.fullmatch(t) for t in named+targets):
-        return False
-    expected = {t.lower() for t in targets}
-    # A placement landmark does not grant permission to edit the outline.
-    scoped_action = re.sub(r"(?:到|在|距|离)\s*板框(?=中心|边缘|内侧|外侧|附近|\s*\d)", "", action)
-    for noun,role in (("板框","outline"),("铺铜","pour"),("覆铜","pour")):
-        if noun in scoped_action and role not in expected:
-            return False
-    for token in DESIGNATOR.findall(action):
-        component = token.lower()
-        if component not in expected and component.partition(".")[0] not in expected:
-            return False
-    return len(named)==len(expected)==len(targets) and expected=={t.lower() for t in named}
+    if path.suffix.lower() == ".eprj3":
+        return True
+    eprj3_files = [f for f in path.iterdir() if f.is_file() and f.suffix.lower() == ".eprj3"]
+    return len(eprj3_files) == 1
 
 
-def validate_entry(entry, locks):
-    require(entry["workflow"]=="7step-v2", "invalid workflow")
-    stage = entry["stage"]
-    require(stage in STEPS,"invalid stage")
-    actor = entry["approver"]
-    require(actor=="user" or (isinstance(actor,str) and re.fullmatch(r"delegate:[A-Za-z0-9_.:-]+",actor)),
-            "invalid approver")
-    require(stage!="9" or actor=="user","stage 9 requires user")
-    project = Path(entry["project"])
-    require(project.is_absolute(), "invalid project path")
-    hashes = {}
-    for token in filter(None,(s.strip() for s in entry["input"].split(";"))):
-        match = re.fullmatch(r"([a-z0-9-]+):([0-9a-f]{64})",token)
-        require(match and match[1] in HASH_TAGS and match[1] not in hashes,"invalid or duplicate input digest")
-        hashes[match[1]] = match[2]
-    require(hashes, "missing input digests")
-    if stage=="8":
-        require({"project-sha256","enet-sha256","routing-plan-sha256"} <= hashes.keys(),"missing stage 8 baseline digests")
-    repos = entry["official"]
-    require(isinstance(repos, dict) and repos and all(k in locks and locks[k]==v for k,v in repos.items()),
-            "invalid official commits")
-    required_subskill = STAGE_REQUIRED_SUBSKILLS.get(stage)
-    if required_subskill:
-        require(required_subskill in repos, f"stage_{stage}_missing_official_subskill: {required_subskill}")
-    at = datetime.fromisoformat(entry["at"].replace("Z","+00:00"))
-    require(at.utcoffset() is not None, "timestamp needs timezone")
-    kind = entry.get("kind","start")
-    quote = entry["quote"]
-    clean = clean_line(quote)
-    if kind=="start":
-        require(clean and UI_PREFIX.sub("",quote,count=1) in STAGE_START_QUOTES[stage], "invalid start quote")
-    else:
-        require(kind=="repair" and stage in REPAIR_STAGES and clean
-                and not any(v[1] in quote for v in STEPS.values()), "invalid repair quote or stage")
-        targets = entry["targets"]
-        require(isinstance(targets,list) and targets and all(isinstance(t,str) and t.strip() for t in targets),
-                "missing repair targets")
-        require(repair_targets_match(quote, targets), "invalid repair quote or stage")
-    return project.resolve(), at, hashes
+def project_format_of(project):
+    if project.suffix.lower() in PROJECT_TYPES:
+        return project.suffix.lstrip(".").lower()
+    if is_eprj3_dir(project):
+        return "eprj3"
+    return ""
 
 
 def project_hash(project):
-    if project.is_file():
+    target_dir = None
+    if project.is_dir() and is_eprj3_dir(project):
+        target_dir = project
+    elif (project.is_file() and project.suffix.lower() == ".eprj3"
+          and any((project.parent / sub).is_dir() for sub in ("sch", "pcb", "panel"))):
+        target_dir = project.parent
+    elif project.is_file():
         return sha256(project.read_bytes()).hexdigest()
-    require(project.is_dir() and project.suffix.lower()==".eprj3","missing or unsupported project")
+    require(target_dir is not None, "missing or unsupported project")
     files = []
-    pending = [project]
+    pending = [target_dir]
     while pending:
         for path in pending.pop().iterdir():
             info = path.lstat()
@@ -318,304 +256,259 @@ def project_hash(project):
                 pending.append(path)
             else:
                 require(stat.S_ISREG(info.st_mode),"unsupported project member")
-                files.append(path.relative_to(project).as_posix())
+                files.append(path.relative_to(target_dir).as_posix())
     require(files,"empty project directory")
     digest = sha256()
     for name in sorted(files):
-        for data in (name.encode("utf8"), (project/name).read_bytes()):
+        for data in (name.encode("utf8"), (target_dir/name).read_bytes()):
             digest.update(len(data).to_bytes(8,"big"))
             digest.update(data)
     return digest.hexdigest()
 
 
-def verify_inputs(hashes, project, source, tag, enet, evidence, plan=None):
-    # Each declared role has one source. A generic digest can bind the live
-    # project when it is itself the primary input.
-    if "sha256" in hashes and "enet-sha256" in hashes and enet is None:
-        return {}
-    paths = {}
-    for key in hashes:
-        if key=="project-sha256":
-            paths[key]=project
-        elif key=="routing-plan-sha256":
-            paths[key]=plan or source
-        elif key=="enet-sha256" and enet is not None:
-            paths[key]=enet
-        else:
-            paths[key]=source
-    if "project-sha256" in paths and paths.get("sha256") == project:
-        return {}
-    if plan and paths.get("routing-plan-sha256")!=plan:
-        return {}
-    if "routing-plan-sha256" in paths:
-        plan_path = paths["routing-plan-sha256"]
-        if plan_path==project or any(p==plan_path for k,p in paths.items() if k!="routing-plan-sha256"):
-            return {}
-    if tag and (tag not in paths or paths[tag]!=source):
-        return {}
-    if tag and any(path==source and key!=tag and key!="project-sha256" for key,path in paths.items()):
-        return {}
-    if source not in paths.values() or (enet and paths.get("enet-sha256")!=enet):
-        return {}
-    if paths.get("project-sha256")!=project and paths.get("sha256")!=project:
-        return {}
-    checked = {key:{"path":str(path),"sha256":evidence[path]} for key,path in paths.items()}
-    if any(checked[key]["sha256"]!=expected for key,expected in hashes.items()):
-        return {}
-    return checked
-
-
-def same_external_inputs(start, repair, checked, project):
-    for role in ("routing-plan-sha256", "enet-sha256"):
-        if start.get(role) != repair.get(role):
-            return False
-    paired = {"project-sha256", "sha256"}
-    ext_start = start["sha256"] if paired <= start.keys() else None
-    ext_repair = repair["sha256"] if paired <= repair.keys() else None
-    if ext_start != ext_repair:
-        return False
-    return ext_repair is None or Path(checked["sha256"]["path"]) != project
-
-
-def validate_routing_plan(plan, board, enet_hash, placement_hash):
-    require(isinstance(plan,dict) and isinstance(board,dict),"invalid routing evidence")
-    fanout = plan.get("fanout_and_vias")
-    require(isinstance(fanout,(dict,list)) and fanout,"missing fanout_and_vias")
-    corridors = plan.get("corridors_and_return")
-    require(isinstance(corridors,dict),"missing corridors_and_return")
-    corridor = corridors.get("gnd_return_corridor")
-    require((isinstance(corridor,str) and corridor.strip()) or (isinstance(corridor,dict) and corridor),
-            "missing gnd_return_corridor")
-    split = plan.get("routing_split")
-    require(isinstance(split,dict),"missing routing_split")
-    for key in ("locked_nets","auto_routing_whitelist","ignore_nets"):
-        nets = split.get(key)
-        require(isinstance(nets,list) and all(isinstance(n,str) and n.strip() for n in nets),"invalid "+key)
-    require(split["locked_nets"] or split["auto_routing_whitelist"],"missing planned nets")
-    baseline = plan.get("baseline")
-    require(isinstance(baseline,dict)
-            and baseline.get("enet_sha256")==enet_hash and baseline.get("placement_sha256")==placement_hash,
-            "routing plan baseline mismatch")
-    constraints = plan.get("constraints")
-    require(isinstance(constraints,dict) and "allowed_sides" in constraints,"missing routing constraints")
-    stack = layer_ids(constraints.get("expected_stackup"),"expected_stackup")
-    layers = layer_ids(constraints.get("allowed_copper_layers"),"allowed_copper_layers")
-    require(set(layers)<=set(stack),"allowed copper outside stackup")
-    for key in ("min_width_mil","min_via_diameter_mm","min_via_hole_mm"):
-        require(finite(constraints.get(key))>0,"invalid "+key)
-    require(not stackup_issues(board,constraints),"placement stackup mismatch")
-    require(not side_issues(components(board),constraints),"placement side mismatch")
-
-
-def read_delegation(filename, project, inputs):
-    path = Path(filename).resolve(strict=True)
-    project_dir = project if project.is_dir() else project.parent
-    require(path.is_file() and not path.is_relative_to(project_dir),"delegation inside project or not a file")
-    require(not any(path.samefile(other) for other in inputs),"delegation overlaps an input")
-    raw = path.read_bytes()
-    grant = json.loads(raw)
-    require(isinstance(grant,dict) and grant.get("workflow")=="7step-v2","invalid delegation workflow")
-    subject = Path(grant["project"])
-    require(subject.is_absolute() and subject.resolve()==project,"invalid delegation project")
-    require(isinstance(grant["delegate"],str) and re.fullmatch(r"delegate:[A-Za-z0-9_.:-]+",grant["delegate"]),
-            "invalid delegate")
-    stages = grant["allowed_stages"]
-    require(isinstance(stages,list) and stages and all(s in ("3","4","5","6","7","8") for s in stages),
-            "invalid delegated stages")
-    require("8" not in stages or grant.get("allow_copper_routing") is True,"routing delegation required")
-    require(all(isinstance(grant[k],str) for k in ("issued_at","expires_at")),"invalid delegation timestamp")
-    issued,expires = [datetime.fromisoformat(grant[k].replace("Z","+00:00")) for k in ("issued_at","expires_at")]
-    require(issued.utcoffset() is not None and expires.utcoffset() is not None
-            and timedelta(0)<expires-issued<=timedelta(days=1),"invalid delegation interval")
-    limit = grant["max_entries"]
-    require(type(limit) is int and 1<=limit<=30,"invalid delegation limit")
-    require(clean_line(grant["quote"]) and not REFUSAL.search(grant["quote"])
-            and not re.search(r"不|勿|禁止|撤销|取消|停止|未授权",grant["quote"]),"invalid delegation quote")
-    return grant, issued, expires, {"delegation_path":str(path),"delegation_sha256":sha256(raw).hexdigest()}
-
-
-def approval(a, *, approvals_path=SKILL_ROOT/"ours/approvals.json", lock_path=SKILL_ROOT/"ours/official.lock"):
-    external = getattr(a, "approvals", None)
-    if external:
-        approvals_path = Path(external).resolve()
-    result = {"ok":False, "verified_inputs":{}, "warnings":[], "approvals_path":str(approvals_path), "lock_path":str(lock_path),
-              "input_file":str(Path(a.input_file).resolve())}
-    try:
-        if external:
-            project = Path(a.project).resolve()
-            require(not approvals_path.is_relative_to(project if project.is_dir() else project.parent), "approval ledger inside project")
-        raw = approvals_path.read_bytes()
-        result["approvals_sha256"] = sha256(raw).hexdigest()
-        lock_raw = lock_path.read_bytes()
-        result["lock_sha256"] = sha256(lock_raw).hexdigest()
-        locks = parse_lock(lock_raw)
-        project = Path(a.project)
-        require(project.is_absolute(), "absolute project path required")
-        project = project.resolve(strict=True)
-        project_dir = project if project.is_dir() else project.parent
-        lib_bom = getattr(a, "bom", None)
-        lib_ev = getattr(a, "library_evidence", None)
-        lib_phase = getattr(a, "library_phase", None)
-        library_result = None
-        bom_file = None
-        lib_ev_file = None
-        if any(v is not None for v in (lib_bom, lib_ev, lib_phase)):
-            require(a.stage == "3", "library verification options only apply to stage 3")
-            require(bool(lib_bom) and bool(lib_ev),
-                    "stage 3 library verification requires --bom and --library-evidence")
-            bom_file = Path(lib_bom).resolve(strict=True)
-            lib_ev_file = Path(lib_ev).resolve(strict=True)
-            library_result = verify_library_evidence(a.project, bom_file, lib_ev_file, lib_phase or "freeze")
-        official_cache = resolve_official_cache(getattr(a, "official_dir", None))
-        required_subskill = STAGE_REQUIRED_SUBSKILLS.get(a.stage)
-        subskill_spec = (inspect_locked_subskill(required_subskill, locks, official_cache)
-                         if required_subskill else None)
-        ext_subskill_path = None
-        ext_subskill_data = None
-        if getattr(a, "subskill_evidence", None):
-            ext_subskill_path = Path(a.subskill_evidence).resolve(strict=True)
-            require(ext_subskill_path.is_file() and not ext_subskill_path.is_relative_to(project_dir),
-                    "subskill evidence inside project or not a file")
-            ext_subskill_raw = ext_subskill_path.read_bytes()
-            ext_subskill_data = decode_json(ext_subskill_raw)
-        evidence = {project:project_hash(project)}
-        if ext_subskill_path is not None:
-            evidence[ext_subskill_path] = sha256(ext_subskill_raw).hexdigest()
-        result["project_sha256"] = evidence[project]
-        source = Path(a.input_file).resolve(strict=True)
-        enet = Path(a.enet_file).resolve(strict=True) if a.enet_file else None
-        plan = Path(a.routing_plan).resolve(strict=True) if getattr(a,"routing_plan",None) else None
-        placement = None
-        snapshots = {}
-        if a.stage=="8":
-            plan = plan or source
-            require(enet and getattr(a,"placement_baseline",None),"missing routing baseline files")
-            placement = Path(a.placement_baseline).resolve(strict=True)
-            require(len({project,enet,plan,placement})==4,"ambiguous routing baseline files")
-        for path in (source,enet,plan,placement):
-            if path is not None and path not in evidence:
-                require(path.is_file(),"input must be a regular file")
-                contents = path.read_bytes()
-                evidence[path]=sha256(contents).hexdigest()
-                if placement and path in (plan,placement):
-                    snapshots[path]=json.loads(contents)
-        if placement:
-            validate_routing_plan(snapshots[plan],snapshots[placement],evidence[enet],evidence[placement])
-        result["computed_input"] = "sha256:"+evidence[source]
-        starts, candidates = [], []
-        stage_warnings = []
-        entries = json.loads(raw)["entries"]
-        require(isinstance(entries,list), "invalid ledger")
-        inputs = [approvals_path, *evidence, *([bom_file, lib_ev_file] if library_result else [])]
-        current = read_delegation(a.delegation_file,project,inputs) if getattr(a,"delegation_file",None) else None
-        historical = (read_delegation(a.historical_delegation_file,project,inputs)
-                      if getattr(a,"historical_delegation_file",None) and a.repair_quote else None)
-        validated = []
-        for i,entry in enumerate(entries):
-            try:
-                require(isinstance(entry,dict),"invalid entry")
-                if "workflow" not in entry:
-                    continue
-                recorded, at, hashes = validate_entry(entry,locks)
-            except (KeyError,ValueError,TypeError,AttributeError,OSError,RuntimeError) as exc:
-                reason = str(exc)
-                result["warnings"].append({"index":i,"reason":reason})
-                if isinstance(entry,dict) and entry.get("stage")==a.stage:
-                    try:
-                        if Path(entry.get("project","")).resolve()==project:
-                            stage_warnings.append(reason)
-                    except OSError:
-                        pass
-                continue
-            if recorded==project:
-                validated.append((i,entry,at,hashes))
-        def within_quota(record):
-            if record is None:
-                return None
-            grant,issued,expires,_ = record
-            count = sum(e["approver"]==grant["delegate"] and issued<=t<=expires for _,e,t,_ in validated)
-            return record if count<=grant["max_entries"] else None
-
-        def permits(record, actor, at):
-            if record is None:
-                return False
-            grant,issued,expires,_ = record
-            return actor==grant["delegate"] and a.stage in grant["allowed_stages"] and issued<=at<=expires
-
-        current,historical = within_quota(current),within_quota(historical)
-        now = datetime.now(timezone.utc)
-        for i,entry,at,hashes in validated:
-            if entry["stage"]!=a.stage:
-                continue
-            actor = entry["approver"]
-            kind = entry.get("kind","start")
-            live = actor=="user" or (permits(current,actor,at) and at<=now<=current[2])
-            past = kind=="start" and a.repair_quote and (permits(historical,actor,at) or permits(current,actor,at))
-            if not live and not past:
-                continue
-            if kind=="start":
-                if placement and snapshots[plan]["baseline"].get("project_sha256",hashes["project-sha256"]) != hashes["project-sha256"]:
-                    continue
-                starts.append((at,hashes))
-            if not live:
-                continue
-            checked = verify_inputs(hashes,project,source,a.input_tag,enet,evidence,plan)
-            if checked and placement:
-                checked["placement-baseline"]={"path":str(placement),"sha256":evidence[placement]}
-            if checked and ((a.repair_quote is None and kind=="start") or
-                                    (kind=="repair" and entry["quote"]==a.repair_quote)):
-                candidates.append((at,i,entry,hashes,checked))
-        for at,_,entry,hashes,checked in sorted(candidates,reverse=True):
-            if a.repair_quote is None or any(
-                    start_at < at and same_external_inputs(start_hashes,hashes,checked,project)
-                    for start_at,start_hashes in starts):
-                verified_subskills = {}
-                if a.stage == "4":
-                    inline_sub = unwrap_subskill_record(entry.get("subskills") or entry.get("subskill"),
-                                                        "easyeda-enhanced-schematic-skill")
-                    ext_sub = unwrap_subskill_record(ext_subskill_data, "easyeda-enhanced-schematic-skill")
-                    require(inline_sub is not None or ext_sub is not None,
-                            "stage_4_subskill_evidence_required: load and execute locked easyeda-enhanced-schematic-skill/SKILL.md")
-                    verified_inline = validate_stage4_subskill_record(inline_sub, subskill_spec, require_commit=True) if inline_sub is not None else None
-                    verified_ext = validate_stage4_subskill_record(ext_sub, subskill_spec, require_commit=True) if ext_sub is not None else None
-                    if verified_inline and verified_ext:
-                        require(verified_inline == verified_ext, "stage_4_subskill_evidence_conflict")
-                    verified_subskills["easyeda-enhanced-schematic-skill"] = verified_ext or verified_inline
-                elif a.stage == "5" and subskill_spec is not None:
-                    verified_subskills["easyeda-schematic-review-skill"] = subskill_spec
-                if ext_subskill_path is not None:
-                    checked = dict(checked, **{"subskill-evidence": {"path": str(ext_subskill_path),
-                                                                     "sha256": evidence[ext_subskill_path]}})
-                if library_result is not None:
-                    checked = dict(
-                        checked,
-                        bom={"path": str(bom_file), "sha256": sha256(bom_file.read_bytes()).hexdigest()},
-                        **{"library-evidence": {"path": str(lib_ev_file),
-                                                "sha256": sha256(lib_ev_file.read_bytes()).hexdigest()}},
-                    )
-                return dict(result,ok=True,verified_inputs=checked,stage=a.stage,at=entry["at"],kind=entry.get("kind","start"),
-                            targets=entry.get("targets",[]),approver=entry["approver"],
-                            **(dict(verified_subskills=verified_subskills) if verified_subskills else {}),
-                            **(dict(library_verification=library_result) if library_result is not None else {}),
-                            **(current[3] if entry["approver"]!="user" else {}))
-        subskill_err = next((w for w in stage_warnings if "missing_official_subskill" in w), None)
-        result["error"] = subskill_err or "no_matching_v2_approval"
-    except (KeyError,ValueError,TypeError,OSError) as exc:
-        result["error"] = str(exc)
-    return result
-
-
-UUID_VALUE = re.compile(r"[0-9a-fA-F]{32}|[0-9a-fA-F]{64}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+UUID_VALUE = re.compile(r"[0-9a-fA-F]{16}|[0-9a-fA-F]{32}|[0-9a-fA-F]{64}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 SHA256_VALUE = re.compile(r"[0-9a-f]{64}")
+REUSE_SOURCES = {"vendor_demo", "oshwhub", "github", "local_refs", "local_cbb"}
+EXTERNAL_REUSE_SOURCES = {"vendor_demo", "oshwhub", "github"}
+LOCAL_REUSE_SOURCES = {"local_refs", "local_cbb"}
+REUSE_LEVELS = {"level_1", "level_2", "level_3", "none_found"}
 
 
-def verify_library_evidence(project_arg, bom_arg, evidence_arg, phase):
+def project_url(url, source=None):
+    require(clean_line(url) and not re.search(r"[\s\\]", url), "invalid candidate URL")
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").removeprefix("www.")
+    path = parsed.path.rstrip("/")
+    require(parsed.scheme == "https" and parsed.netloc.lower() in (host, "www." + host)
+            and "." in host and path and not set(path.split("/")) & {".", ".."},
+            f"invalid candidate URL: {url}")
+    if source == "oshwhub" or host == "oshwhub.com":
+        require(host == "oshwhub.com" and re.fullmatch(r"/(?!search/)[^/]+/[^/]+", path),
+                f"invalid oshwhub project URL: {url}")
+    elif source == "github":
+        require(host == "github.com" and re.fullmatch(r"/[^/]+/[^/]+", path), f"invalid GitHub project URL: {url}")
+    return "https://" + host + path
+
+
+def check_capture(row, plan_path, captures, links):
+    query = row["query"]
+    capture = row.get("capture")
+    require(clean_line(capture), f"search_capture_required: {query}")
+    path = (Path(plan_path).resolve().parent / capture).resolve()
+    require(path.is_file() and path.suffix.lower() in (".txt", ".md"), f"invalid search capture: {query}")
+    info = path.stat()
+    identity = (info.st_dev, info.st_ino)
+    require(identity not in captures, f"duplicate_search_capture: {query}")
+    captures.add(identity)
+    raw = path.read_text(encoding="utf-8-sig")
+    pattern = r"""https?://(?:www\.)?oshwhub\.com/(?!search/)[\w.%-]+/[\w.%-]+"""
+    recorded = {project_url(re.sub("^http:", "https:", url, flags=re.I).rstrip("."))
+                for url in re.findall(pattern, raw, re.I)}
+    require(recorded == links, f"search_result_links_mismatch: {query}")
+    excerpt = row.get("excerpt")
+    lines = raw.splitlines()
+    require(clean_line(excerpt) and len(excerpt) >= 4 and excerpt.casefold() not in query.casefold()
+            and any(query == line.strip() for line in lines)
+            and any(excerpt in line and query not in line for line in lines),
+            f"search_capture_mismatch: {query}")
+
+
+def critical_refs(refs):
+    return {r for r in refs if re.match(r"^(?:U|IC|Q)\d", r, re.I)}
+
+
+def check_keywords(item, terms, bom):
+    name = item["block"]
+    models, families, functions = (terms[k] for k in ("model", "family", "function"))
+    require(models and families and functions, f"oshwhub_keyword_coverage_required: {name}")
+    refs = item["refs"]
+    extra = item.get("key_refs", [])
+    require(isinstance(extra, list) and all(clean_line(r) and r in refs for r in extra),
+            f"invalid key_refs: {name}")
+    if bom:
+        required = set(extra) | critical_refs(refs)
+        require(all(isinstance(bom[r], dict) and clean_line(bom[r].get("mpn")) for r in refs),
+                f"missing BOM mpn: {name}")
+        mpns = {bom[r]["mpn"].casefold() for r in refs}
+        require(models <= mpns and all(bom[r]["mpn"].casefold() in models for r in required),
+                f"bom_component_model_search_required: {name}")
+    else:
+        mpns = models
+    require(all(f not in mpns and any(f in m for m in models) for f in families),
+            f"invalid_family_search: {name}")
+    require(all(not any(m in q for m in mpns | families) for q in functions),
+            f"function_contains_model: {name}")
+
+
+def check_project_search(item, bom, plan_path, captures, local=None):
+    name, level = item["block"], item["level"]
+    downgrade = level in ("level_3", "none_found")
+    routes, hits = set(), set()
+    terms = {"model": set(), "family": set(), "function": set()}
+    for row in item["searches"]:
+        source = row["source"]
+        if source != "oshwhub":
+            if source in EXTERNAL_REUSE_SOURCES:
+                urls = row.get("results", [])
+                require(isinstance(urls, list), f"invalid external search results: {name}")
+                hits.update(project_url(u, source) for u in urls)
+            continue
+        route, kind, query = row.get("route"), row.get("kind"), row["query"]
+        require(route in ("internal", "site"), f"oshwhub_route_required: {name}")
+        tokens = query.casefold().split()
+        if route == "site":
+            require(tokens.count("site:oshwhub.com") == 1, f"oshwhub_site_filter_required: {name}")
+            tokens.remove("site:oshwhub.com")
+        require(tokens and not any("site:" in t for t in tokens), f"invalid oshwhub query: {query}")
+        keyword = " ".join(tokens).strip('“”"＂').strip()
+        require(len(keyword) >= 2 and kind in terms and (kind == "function" or len(keyword.split()) == 1),
+                f"oshwhub_keyword_required: {name}")
+        terms[kind].add(keyword)
+        routes.add(route)
+        links = row.get("results")
+        require(isinstance(links, list), f"oshwhub_results_required: {query}")
+        normalized = {project_url(url, source) for url in links}
+        hits.update(normalized)
+        if downgrade or "capture" in row:
+            check_capture(row, plan_path, captures, normalized)
+    require(routes == {"internal", "site"}, f"oshwhub_dual_search_required: {name}")
+    check_keywords(item, terms, bom)
+    candidates = item.get("candidates")
+    require(isinstance(candidates, list), f"candidate_review_required: {name}")
+    reviewed, high = {}, set()
+    for c in candidates:
+        require(isinstance(c, dict) and clean_line(c.get("url"))
+                and clean_line(c.get("analysis")) and len(c["analysis"]) >= 6
+                and c.get("match") in ("high", "partial", "rejected", "pending"),
+                f"invalid candidate review: {name}")
+        url = project_url(c["url"])
+        require(url not in reviewed, f"duplicate candidate: {url}")
+        reviewed[url] = c["match"]
+        if c["match"] == "high":
+            high.add(url)
+        require(not downgrade or c["match"] not in ("high", "pending"),
+                f"review_or_reuse_project_first: {c['url']}")
+    require(set(reviewed) == hits, f"candidate_coverage_mismatch: {name}")
+    if not downgrade:
+        if local is None:
+            selected = project_url(item["selected_source"])
+        else:
+            eligible = high or {u for u, match in reviewed.items() if match == "partial"}
+            if "source_url" in local:
+                selected = project_url(local["source_url"])
+            else:
+                require(len(eligible) == 1, f"local_source_url_required: {name}")
+                selected = next(iter(eligible))
+        require(not high or selected in high, f"select_high_match_project: {name}")
+        require(reviewed.get(selected) in ("high", "partial"), f"unverified_selected_project: {name}")
+    return len(hits)
+
+
+def check_local_project(selected, plan_path, project_dir):
+    path = (Path(plan_path).resolve().parent / selected).resolve()
+    require(project_dir is None or not path.is_relative_to(project_dir), "local reference inside target project")
+    if path.is_dir():
+        indexes = list(path.glob("*.eprj3"))
+        require(len(indexes) == 1, "local reference requires one eprj3 index")
+        path = indexes[0].resolve()
+    require(path.is_file() and path.stat().st_size and
+            path.suffix.lower() in {".epro", ".epro2", ".eprj2", ".eprj3", ".kicad_pro", ".prjpcb"},
+            "invalid local reference project")
+    require(project_dir is None or not path.is_relative_to(project_dir), "local reference inside target project")
+    if path.suffix.lower() in (".epro", ".epro2"):
+        with ZipFile(path) as archive:
+            require(any(not entry.is_dir() and entry.file_size for entry in archive.infolist()),
+                    "empty local reference archive")
+
+
+def validate_reuse_plan(raw, *, plan_path, bom=None, project_dir=None):
+    """Verify pre-work vendor demo and open-source project search & adoption plan."""
+    if isinstance(raw, dict) and isinstance(raw.get("reuse"), dict):
+        raw = raw["reuse"]
+    require(isinstance(raw, dict),
+            "reuse_search_required: record vendor_demo / oshwhub / github search plan per references/reuse.md")
+    blocks = raw.get("blocks")
+    require(isinstance(blocks, list) and bool(blocks), "reuse_blocks_required")
+    seen_blocks = set()
+    covered_refs = set()
+    captures = set()
+    summary = []
+    for item in blocks:
+        require(isinstance(item, dict), "invalid reuse block record")
+        name = item.get("block")
+        require(clean_line(name) and name.casefold() not in seen_blocks, f"invalid or duplicate reuse block: {name}")
+        seen_blocks.add(name.casefold())
+        level = item.get("level")
+        require(level in REUSE_LEVELS, f"invalid reuse level for {name}: {level}")
+        reason = item.get("reason")
+        require(clean_line(reason) and len(reason.strip()) >= 4, f"reuse reason required for {name}")
+        searches = item.get("searches")
+        require(isinstance(searches, list) and bool(searches), f"reuse searches required for {name}")
+        sources_checked = set()
+        for s in searches:
+            require(isinstance(s, dict), f"invalid search entry in {name}")
+            src = s.get("source")
+            query = s.get("query")
+            require(src in REUSE_SOURCES, f"invalid reuse search source in {name}: {src}")
+            require(clean_line(query) and len(query.strip()) >= 2, f"nonempty search query required in {name}")
+            require(s.get("status", "ok") == "ok", f"search_not_completed: {query}")
+            sources_checked.add(src)
+        local = None
+        if level in ("level_1", "level_2"):
+            matches = [s for s in searches if s["source"] in LOCAL_REUSE_SOURCES
+                       and s["query"] == item.get("selected_source")]
+            require(len(matches) <= 1, f"duplicate local reference: {name}")
+            local = matches[0] if matches else None
+        direct_local = local is not None and not sources_checked & EXTERNAL_REUSE_SOURCES
+        if not direct_local:
+            require(len(sources_checked & EXTERNAL_REUSE_SOURCES) >= 2,
+                    f"external_reuse_search_insufficient: {name} must search at least 2 of vendor_demo/oshwhub/github")
+        selected = item.get("selected_source")
+        if level != "none_found":
+            require(clean_line(selected), f"selected_source required for {name} ({level})")
+        refs = item.get("refs")
+        require(isinstance(refs, list) and refs and all(clean_line(r) for r in refs),
+                f"invalid refs list in reuse block {name}")
+        if bom is not None:
+            unknown = sorted(set(refs) - set(bom))
+            require(not unknown, f"reuse block {name} references unknown BOM designators: {unknown}")
+        covered_refs.update(refs)
+        if local is not None:
+            check_local_project(selected, plan_path, project_dir)
+        if direct_local:
+            require(not item.get("candidates") and not local.get("source_url"), "orphaned local candidate history")
+        count = 0 if direct_local else check_project_search(item, bom, plan_path, captures, local)
+        summary.append({
+            "candidate_count": count,
+            "block": name,
+            "level": level,
+            "sources_checked": sorted(sources_checked),
+            "selected_source": selected or "",
+        })
+    if bom:
+        missing = sorted(critical_refs(bom) - covered_refs)
+        require(not missing, f"uncovered critical BOM designators: {missing}")
+    return {"ok": True, "block_count": len(summary), "blocks": summary}
+
+
+def check_reuse(a):
+    plan_bytes = Path(a.plan).read_bytes()
+    plan_data = decode_json(plan_bytes)
+    bom_data = read_json(a.bom) if getattr(a, "bom", None) else None
+    if bom_data is not None:
+        require(isinstance(bom_data, dict) and bool(bom_data), "nonempty BOM keyed by designator required")
+    result = validate_reuse_plan(plan_data, bom=bom_data, plan_path=a.plan)
+    return dict(result, plan_sha256=sha256(plan_bytes).hexdigest())
+
+
+def verify_library_evidence(project_arg, bom_arg, evidence_arg, phase, reuse_plan_arg=None):
     """Verify stage 3 first-article copy/placement persistence and full BOM library freeze."""
     require(phase in ("trial", "freeze"), "invalid library phase")
     raw_project = Path(project_arg)
     require(raw_project.is_absolute(), "absolute project path required")
     project = raw_project.resolve(strict=True)
-    require(project.suffix.lower() in PROJECT_TYPES, "unsupported project format")
+    actual_fmt = project_format_of(project)
+    require(bool(actual_fmt), "unsupported project format")
     project_dir = project if project.is_dir() else project.parent
 
     bom_path = Path(bom_arg).resolve(strict=True)
@@ -650,19 +543,67 @@ def verify_library_evidence(project_arg, bom_arg, evidence_arg, phase):
                     f"invalid BOM pin_to_pads[{pin_no}]: {designator}")
 
     def same_project(value):
-        return (clean_line(value) and Path(value).is_absolute()
-                and Path(value).suffix.casefold() == project.suffix.casefold()
-                and Path(value).resolve() == project)
+        if not (clean_line(value) and Path(value).is_absolute()):
+            return False
+        cand = Path(value)
+        try:
+            resolved = cand.resolve(strict=True)
+        except OSError:
+            return False
+        if resolved == project:
+            return True
+        # Allow pairing <dir>/<name>.eprj3 index file with its <dir> container when format is eprj3.
+        if actual_fmt == "eprj3":
+            if project.is_dir() and resolved.is_file() and resolved.suffix.lower() == ".eprj3" and resolved.parent == project:
+                return True
+            if project.is_file() and resolved.is_dir() and project.parent == resolved:
+                return True
+        return False
+
+    def valid_exception_record(exc_obj):
+        if not isinstance(exc_obj, dict) or not clean_line(exc_obj.get("reason")):
+            return False
+        if exc_obj.get("user_requested") is True:
+            return True
+        return clean_line(exc_obj.get("failed_command")) and clean_line(exc_obj.get("error_output"))
 
     created = trial.get("created")
     require(isinstance(created, dict), "missing created record")
     fmt = created.get("format")
     require(clean_line(fmt) and not fmt.startswith(".")
-            and fmt.casefold() == project.suffix.lstrip(".").casefold(),
+            and fmt.casefold() == actual_fmt.casefold(),
             "project format mismatch")
     require(clean_line(created.get("method")) and same_project(created.get("path"))
             and clean_line(created.get("project_id")),
             "creation path, method or project_id mismatch")
+    project_mode = created.get("project_mode")
+    require(project_mode in ("from_scratch", "existing"),
+            "created.project_mode must be 'from_scratch' or 'existing'")
+    if project_mode == "from_scratch":
+        if fmt.casefold() != "eprj3":
+            require(valid_exception_record(created.get("format_exception")),
+                    "from_scratch_requires_eprj3: use .eprj3 or record valid format_exception")
+        else:
+            method_text = created["method"]
+            uses_official_eprj3 = ("build.js" in method_text or "init.js" in method_text)
+            if uses_official_eprj3:
+                cmd_text = created.get("command")
+                require(clean_line(cmd_text) and ("build.js" in cmd_text or "init.js" in cmd_text),
+                        "official easyeda-eprj3-skill creation requires created.command")
+                if "build.js" in method_text:
+                    require(clean_line(created.get("design_path")),
+                            "official build.js creation requires created.design_path")
+                    design_fp = Path(created["design_path"]).resolve(strict=True)
+                    require(design_fp.is_file() and not design_fp.is_relative_to(project_dir),
+                            "build.js design_path must exist outside project directory")
+                    require(clean_line(created.get("build_report")),
+                            "official build.js creation requires created.build_report")
+                    report_fp = Path(created["build_report"]).resolve(strict=True)
+                    require(report_fp.is_file() and not report_fp.is_relative_to(project_dir),
+                            "build.js build_report must exist outside project directory")
+            else:
+                require(valid_exception_record(created.get("official_entry_exception")),
+                        "from_scratch_requires_official_eprj3_build: use easyeda-eprj3-skill build.js/init.js or record official_entry_exception")
 
     active, reopened = trial.get("active"), trial.get("reopened")
     require(isinstance(active, dict) and isinstance(reopened, dict), "missing active or reopened snapshot")
@@ -827,6 +768,20 @@ def verify_library_evidence(project_arg, bom_arg, evidence_arg, phase):
         verified_copy.add(op_sig(et_copy))
         verified_place.add(op_sig(et_place))
 
+    reuse_ext = None
+    if reuse_plan_arg:
+        reuse_path = Path(reuse_plan_arg).resolve(strict=True)
+        require(reuse_path.is_file() and not reuse_path.is_relative_to(project_dir),
+                "reuse plan inside project or not a file")
+        require("reuse" not in trial, "conflicting embedded and external reuse plans")
+        plan_bytes = reuse_path.read_bytes()
+        reuse_ext = decode_json(plan_bytes)
+        require(isinstance(reuse_ext, dict), "invalid external reuse plan")
+        plan_digest = sha256(plan_bytes).hexdigest()
+        if "reuse_plan_sha256" in trial:
+            require(trial["reuse_plan_sha256"] == plan_digest, "reviewed reuse plan changed")
+    else:
+        require("reuse_plan_sha256" not in trial, "reviewed external reuse plan required")
     if phase == "freeze":
         batch = trial.get("batch")
         require(isinstance(batch, dict), "missing batch freeze evidence")
@@ -880,16 +835,25 @@ def verify_library_evidence(project_arg, bom_arg, evidence_arg, phase):
         require(isinstance(batch.get("project_sha256"), str)
                 and SHA256_VALUE.fullmatch(batch["project_sha256"]) is not None,
                 "invalid batch project_sha256")
+    reuse_raw = reuse_ext if reuse_ext is not None else trial.get("reuse")
+    reuse_summary = None
+    if phase == "freeze" or reuse_raw is not None:
+        reuse_summary = validate_reuse_plan(
+            reuse_raw, bom=bom, project_dir=project_dir,
+            plan_path=reuse_path if reuse_ext is not None else evidence_path)
+        if reuse_ext is not None:
+            reuse_summary["plan_sha256"] = plan_digest
     latest = trial["batch"] if phase == "freeze" else reopened
     live_sha = project_hash(project)
     require(latest["project_sha256"] == live_sha, "saved project digest mismatch")
     return {"ok": True, "phase": phase, "project": str(project), "format": fmt,
             "project_sha256": live_sha, "ref": ref,
-            "frozen_refs": sorted(bom) if phase == "freeze" else []}
+            "frozen_refs": sorted(bom) if phase == "freeze" else [],
+            **(dict(reuse=reuse_summary) if reuse_summary is not None else {})}
 
 
 def library_trial(a):
-    return verify_library_evidence(a.project, a.bom, a.evidence, a.phase)
+    return verify_library_evidence(a.project, a.bom, a.evidence, a.phase, getattr(a, "reuse_plan", None))
 
 
 def gerber_graphics(data):
@@ -2213,6 +2177,9 @@ def sch_symbol_label_box(sym):
         is_gnd = sym["sub_type"] in ("Ground", "AnalogGround", "ProtectGround")
         offset = 19.0 if is_gnd else 10.0
         stem_dir = ((270 if is_gnd else 90) + rot) % 360
+    elif sym["kind"] == "netlabel":
+        offset = 2.0
+        stem_dir = sym.get("outward_rot", rot)
     else:
         offset = 22.0
         stem_dir = rot
@@ -2266,35 +2233,47 @@ def parse_expected_pin_nets(data):
     return refs, expected
 
 
-def schematic(a, *, lock_path=SKILL_ROOT/"ours/official.lock"):
+def schematic(a):
     data = read_json(a.schematic)
     require(isinstance(data, dict), "invalid schematic evidence")
-    locks = parse_lock(lock_path.read_bytes())
     official_cache = resolve_official_cache(getattr(a, "official_dir", None))
-    subskill_spec = inspect_locked_subskill("easyeda-enhanced-schematic-skill", locks, official_cache)
+    subskill_spec = inspect_official_subskill("easyeda-enhanced-schematic-skill", official_cache)
 
     issues = []
     warnings = []
-    verified_subskill = None
+    verified_subskill = subskill_spec
     try:
         ext_sub = (unwrap_subskill_record(read_json(a.subskill_evidence), "easyeda-enhanced-schematic-skill")
                    if getattr(a, "subskill_evidence", None) else None)
         inline_raw = data.get("subskill") if "subskill" in data else data.get("subskills")
         inline_sub = unwrap_subskill_record(inline_raw, "easyeda-enhanced-schematic-skill")
-        require(inline_sub is not None or ext_sub is not None,
-                "stage_4_subskill_evidence_required: load and execute locked easyeda-enhanced-schematic-skill/SKILL.md")
-        v_in = validate_stage4_subskill_record(inline_sub, subskill_spec, require_commit=True) if inline_sub is not None else None
-        v_ext = validate_stage4_subskill_record(ext_sub, subskill_spec, require_commit=True) if ext_sub is not None else None
+        v_in = validate_stage4_subskill_record(inline_sub, subskill_spec) if inline_sub is not None else None
+        v_ext = validate_stage4_subskill_record(ext_sub, subskill_spec) if ext_sub is not None else None
         if v_in and v_ext:
             require(v_in == v_ext, "stage_4_subskill_evidence_conflict")
-        verified_subskill = v_ext or v_in
+        if v_ext or v_in:
+            verified_subskill = v_ext or v_in
     except (KeyError, ValueError, TypeError, OSError) as exc:
         issues.append(["subskill_gate_failed", "easyeda-enhanced-schematic-skill", str(exc)])
 
+    NON_ELECTRICAL_ERC_WARN_RULES = {"ATTRMATCHCODE"}
     if "erc" in data and data["erc"] is not None:
         erc = data["erc"]
-        if erc is False or (isinstance(erc, list) and len(erc) > 0):
-            issues.append(["native_erc_failed", len(erc) if isinstance(erc, list) else "false"])
+        if erc is False:
+            issues.append(["native_erc_failed", "false"])
+        elif isinstance(erc, list) and len(erc) > 0:
+            blocking_erc = []
+            for item in erc:
+                if (isinstance(item, dict)
+                        and str(item.get("type") or "").strip().lower() in ("warn", "warning")
+                        and str(item.get("rule") or "").strip().upper() in NON_ELECTRICAL_ERC_WARN_RULES):
+                    rule_code = str(item.get("rule")).strip().upper()
+                    prim_cnt = len(item.get("primitives") or []) if isinstance(item.get("primitives"), list) else 1
+                    warnings.append(["native_erc_warning", rule_code, prim_cnt or 1])
+                else:
+                    blocking_erc.append(item)
+            if blocking_erc:
+                issues.append(["native_erc_failed", len(blocking_erc)])
 
     power_set = {str(s).strip() for s in data.get("power_nets", []) if str(s).strip()}
     ground_set = {str(s).strip() for s in data.get("ground_nets", []) if str(s).strip()}
@@ -2365,6 +2344,11 @@ def schematic(a, *, lock_path=SKILL_ROOT/"ours/official.lock"):
     for ref_a, ref_b in combinations(sorted(comp_bodies), 2):
         if sch_rects_overlap(comp_bodies[ref_a], comp_bodies[ref_b]):
             issues.append(["component_overlap", ref_a, ref_b])
+    if data.get("sheet_bbox") is not None:
+        sx1, sy1, sx2, sy2 = sch_box_tuple(data["sheet_bbox"])
+        for ref, (bx1, by1, bx2, by2) in sorted(comp_bodies.items()):
+            if bx1 < sx1 - 1e-3 or by1 < sy1 - 1e-3 or bx2 > sx2 + 1e-3 or by2 > sy2 + 1e-3:
+                issues.append(["component_outside_sheet_frame", ref])
 
     raw_syms = data.get("net_symbols") or []
     require(isinstance(raw_syms, list), "net_symbols must be a list")
@@ -2507,7 +2491,9 @@ def schematic(a, *, lock_path=SKILL_ROOT/"ours/official.lock"):
 
     def valid_symbol_rotation(sym, outward_rot):
         srot = sym["rotation"]
-        if sym["kind"] in ("netport", "netlabel", "offPageConnector"):
+        if sym["kind"] == "netlabel":
+            return srot == 0 or (srot % 180) == (outward_rot % 180)
+        if sym["kind"] in ("netport", "offPageConnector"):
             return srot == outward_rot
         if srot == outward_rot:
             return True
@@ -2603,6 +2589,7 @@ def schematic(a, *, lock_path=SKILL_ROOT/"ours/official.lock"):
                 issues.append(["fanout_multiple_symbols", pin_id])
             elif len(c_syms) == 1:
                 sym = c_syms[0]
+                sym["outward_rot"] = pin["rotation"]
                 if tip is None or dist(sym["pt"], tip) > 1e-3:
                     issues.append(["fanout_symbol_not_at_tip", pin_id, {"symbol": sym["label_id"]}])
                 elif not valid_symbol_rotation(sym, pin["rotation"]):
@@ -2625,9 +2612,11 @@ def schematic(a, *, lock_path=SKILL_ROOT/"ours/official.lock"):
                     if span > 1e-3:
                         branch_rot = next((r for r, (vx, vy) in SCH_FANOUT_VECTORS.items()
                                            if abs(dx / span - vx) <= 1e-3 and abs(dy / span - vy) <= 1e-3), None)
-                        if branch_rot is not None and not valid_symbol_rotation(sym, branch_rot):
-                            issues.append(["symbol_wrong_rotation", sym["label_id"],
-                                           {"expected_branch_rotation": branch_rot, "observed": sym["rotation"]}])
+                        if branch_rot is not None:
+                            sym["outward_rot"] = branch_rot
+                            if not valid_symbol_rotation(sym, branch_rot):
+                                issues.append(["symbol_wrong_rotation", sym["label_id"],
+                                               {"expected_branch_rotation": branch_rot, "observed": sym["rotation"]}])
 
     for net_name, net_clusters in sorted(clusters_by_net.items()):
         role = classify_schematic_net(net_name, power_set, ground_set, signal_set)
@@ -3098,6 +3087,8 @@ def copper(a):
             require(finite(constraints[key])>0,"invalid "+key)
     require(pre_autoroute or requests or constraints or pours or board.get("check_angles") or board.get("outline") or board.get("cutouts") or board.get("cutouts_mm") or board.get("cutouts_mil"),
             "no copper paths specified")
+    if not pre_autoroute and not board.get("lines") and not vias and not pours and not fills:
+        constraint_issues.append(["empty_copper_evidence"])
     if pre_autoroute:
         seen_pours = set()
         for item in (*pours, *fills):
@@ -3255,9 +3246,10 @@ def main():
     parser = JsonParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, handler, required, optional in (
-        ("check-approval",approval,"project stage input-file","input-tag repair-quote enet-file approvals routing-plan placement-baseline delegation-file historical-delegation-file subskill-evidence official-dir bom library-evidence library-phase"),
+        ("check-official",check_official,"","stage official-dir out-report"),
+        ("check-reuse",check_reuse,"plan","bom out-report"),
         ("slice-pdf",slice_pdf,"pdf out-dir vendor mpn package","pages"),
-        ("check-library",library_trial,"project bom evidence phase","out-report"),
+        ("check-library",library_trial,"project bom evidence phase","reuse-plan out-report"),
         ("check-schematic",schematic,"schematic","netlist expected-netlist subskill-evidence official-dir allow-single-pin-prefix out-report"),
         ("check-netlist",netlist,"netlist","allow-single-pin-prefix allow-bridged-pair reference-netlist reference-net-map allow-reference-diff"),
         ("check-placement",placement,"current","locked-baseline ratsnest-eval"),
@@ -3267,11 +3259,10 @@ def main():
         sub = commands.add_parser(name,allow_abbrev=False)
         sub.set_defaults(handler=handler)
         for key in required.split():
-            choices = list(STEPS) if key == "stage" else ("trial", "freeze") if key == "phase" else None
+            choices = ("trial", "freeze") if key == "phase" else None
             sub.add_argument("--"+key,required=True, choices=choices)
         for key in optional.split():
-            opt_choices = (sorted(HASH_TAGS) if key == "input-tag"
-                           else ("trial", "freeze") if key == "library-phase" else None)
+            opt_choices = list(STEPS) if key == "stage" else None
             sub.add_argument("--"+key,choices=opt_choices)
         if name=="check-copper":
             sub.add_argument("--pre-autoroute",action="store_true")

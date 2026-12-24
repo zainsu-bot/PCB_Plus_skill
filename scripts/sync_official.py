@@ -1,4 +1,4 @@
-"""Populate or verify the official EasyEDA repositories at their locked commits outside the skill discovery tree."""
+"""Populate or verify the required official EasyEDA sub-skills outside the skill discovery tree."""
 import argparse
 import json
 import os
@@ -8,10 +8,10 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-from verify_pcb_plus import parse_lock
+from verify_pcb_plus import OFFICIAL_SUBSKILL_ENTRIES, inspect_official_subskill
 
-ROOT = Path(__file__).resolve().parents[2]
-LEXICAL_ROOT = Path(os.path.abspath(__file__)).parents[2]
+ROOT = Path(__file__).resolve().parents[1]
+LEXICAL_ROOT = Path(os.path.abspath(__file__)).parents[1]
 
 
 def official_dir(explicit=None, root=ROOT):
@@ -45,41 +45,32 @@ def git(repo, *args):
     return result.stdout.strip()
 
 
-def checkout(repo, revision, check_only):
-    if repo.resolve() != repo:
-        raise ValueError("redirected checkout path")
-    if not (repo / ".git").exists():
-        if check_only:
-            raise ValueError("missing repository")
-        if repo.exists() and any(repo.iterdir()):
-            raise ValueError("destination is not an empty directory")
-        repo.mkdir(parents=True, exist_ok=True)
-        git(repo, "init")
-    if Path(git(repo, "rev-parse", "--show-toplevel")).resolve() != repo:
-        raise ValueError("unexpected repository root")
-    if git(repo, "status", "--porcelain"):
-        raise ValueError("dirty checkout")
-    # An interrupted first fetch can leave an initialized repository without HEAD.
-    head = git(repo, "rev-parse", "--revs-only", "HEAD")
-    if head != revision and not check_only:
-        url = f"https://github.com/easyeda/{repo.name}.git"
-        if "origin" not in git(repo, "remote").splitlines():
-            git(repo, "remote", "add", "origin", url)
-        if git(repo, "config", "--get", "remote.origin.url") != url:
-            raise ValueError("unexpected origin URL")
-        git(repo, "fetch", "--depth", "1", "origin", revision)
-        if git(repo, "rev-parse", "FETCH_HEAD") != revision:
-            raise ValueError("unexpected fetched revision")
-        git(repo, "checkout", "--detach", "FETCH_HEAD")
-        return checkout(repo, revision, True)
-    if head != revision:
-        raise ValueError(f"expected {revision}, found {head or 'unborn HEAD'}")
-    return head
+def ensure_repo(cache: Path, name: str, entry_rel: str, check_only: bool):
+    repo = cache / name
+    if check_only:
+        info = inspect_official_subskill(name, cache)
+        return {"ok": True, "entry": entry_rel, "path": info["path"]}
+    url = f"https://github.com/easyeda/{name}.git"
+    if not repo.exists():
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "clone", "--depth", "1", url, str(repo)],
+            capture_output=True, text=True, errors="replace",
+        )
+        if result.returncode:
+            raise ValueError(result.stderr.strip() or "git clone failed")
+    elif (repo / ".git").exists() and not git(repo, "status", "--porcelain"):
+        if "origin" in git(repo, "remote").splitlines():
+            subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(repo), "pull", "--ff-only"],
+                capture_output=True, text=True, errors="replace",
+            )
+    info = inspect_official_subskill(name, cache)
+    return {"ok": True, "entry": entry_rel, "path": info["path"]}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="verify locally without fetching")
+    parser.add_argument("--check", action="store_true", help="verify required official skills exist locally")
     parser.add_argument("--official-dir", help="external vendor cache directory (default: ../.pcb-plus-official)")
     args = parser.parse_args()
     rows = {}
@@ -90,13 +81,11 @@ def main():
                 raise ValueError(f"official cache overlaps skill discovery directory: {guarded}")
         if not args.check:
             cache.mkdir(parents=True, exist_ok=True)
-        locks = parse_lock((ROOT / "ours/official.lock").read_bytes())
-        for name, revision in locks.items():
+        for name, entry_rel in OFFICIAL_SUBSKILL_ENTRIES.items():
             try:
                 if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
                     raise ValueError("invalid repository name")
-                head = checkout(cache / name, revision, args.check)
-                rows[name] = {"ok": True, "head": head}
+                rows[name] = ensure_repo(cache, name, entry_rel, args.check)
             except (ValueError, OSError) as exc:
                 rows[name] = {"ok": False, "error": str(exc)}
         report = {"ok": all(r["ok"] for r in rows.values()), "official_dir": str(cache), "repositories": rows}
