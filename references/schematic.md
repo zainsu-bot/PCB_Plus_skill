@@ -24,6 +24,8 @@
 开工句：`可以开始：原理图审查`。
 
 1. **强制加载官方审查子技能** `.pcb-plus-official/easyeda-schematic-review-skill/SKILL.md`（可用 `check-official --stage 5` 核实存在；点名仿真核验时一并加载 `.pcb-plus-official/spice-model-skill/SKILL.md`）：
+   CLI 审查前记录会话清单。invoke 超时后停止后续阶段，保留命令、stderr、退出码及前后会话差异。渲染端可能仍在运行，先确认调用结束。只清理由本次任务创建且确认无未保存更改的临时会话，无法确认时保留现场。
+   排除会话冲突后，可在副本上加 `--invoke-timeout 180000` 重试一次。仍超时记为受阻。同版真实导出的 .enet 可单列文件审查结果，不能回填 CLI 通过。
    给定 `.enet` 用 `--source file`；无头 `eda.js`（`.pcb-plus-official/easyeda-eprj3-skill/SKILL.md`）`search/pins/netlist/sch-drc/screenshot` 虽不主动改图元，打开本地工程前仍须关闭同工程 GUI；打开 `.eprj3` 可能升级文件格式，事前提醒备份。审查报告写工程外。`--mode quick` 只报退出码与各级数量，阅读正文先征得用户同意。运行 `check-netlist` 查单端、拼写近似孤立网、跨电感/磁珠/0Ω 的电源域及 FB/COMP/SW 私有网碰撞；按[SDK 已知硬坑](pitfalls.md)逐项复核并披露 P0 / P2。
   凡有参考原理图或参考网表输入，必须逐轨输出《参考图 vs 当前图 器件数量与阻容值差异对账表》（核清每条电源轨去耦容值/颗数与复位/配置上下拉阻值；有参考 JSON 网表时加跑 `check-netlist --reference-netlist`，刻意删改对传 `--allow-reference-diff`），严禁静默漏掉参考去耦电容或擅改阻容参数。第 4 步已批准工程可先做纯只读审查。
 2. 第二次精读下载到本地的原厂 PDF。每颗 IC 和关键无源件逐项注明具体版本、页码、位号/脚号，核供电去耦、分压公式、使能耐压、启动电平、EPAD 接地、NC/DNC，以及晶振负载电容、功率电感饱和电流、天线匹配。依据独立于模型生成结果。与开源板冲突则交《三方对照审阅单》，并列手册典型接法、参考板接法、本次采用方案及理由。

@@ -415,10 +415,73 @@ def check_local_project(selected, plan_path, project_dir):
             path.suffix.lower() in {".epro", ".epro2", ".eprj2", ".eprj3", ".kicad_pro", ".prjpcb"},
             "invalid local reference project")
     require(project_dir is None or not path.is_relative_to(project_dir), "local reference inside target project")
-    if path.suffix.lower() in (".epro", ".epro2"):
+    suffix = path.suffix.lower()
+    error = "invalid local reference project content"
+
+    def companion(doc):
+        resolved = doc.resolve()
+        return (resolved.is_relative_to(path.parent) and
+                (project_dir is None or not resolved.is_relative_to(project_dir)) and
+                resolved.is_file() and resolved.stat().st_size > 0)
+
+    def design(stream, kind):
+        # Library DOCHEADs may precede the actual page or board.
+        found = False
+        for line in stream:
+            head, sep, body = line.partition(b"||")
+            if not sep:
+                continue
+            tag = json.loads(head).get("type")
+            if tag == "DOCHEAD":
+                found = json.loads(body.rstrip(b"|\r\n ")).get("docType") == kind
+            elif found and tag in {"COMPONENT", "WIRE", "PAD", "LINE", "VIA", "POLY"}:
+                return True
+        return False
+
+    if suffix == ".eprj3":
+        index = json.loads(path.read_bytes())
+        require(isinstance(index, dict) and index.get("format") == "folder"
+                and isinstance(index.get("profile"), dict) and index.get("name"), error)
+        for pattern, kind in (("sch/**/*.esch2", "SCH_PAGE"), ("pcb/**/*.epcb2", "PCB")):
+            for doc in path.parent.glob(pattern):
+                if companion(doc):
+                    with doc.open("rb") as stream:
+                        if design(stream, kind):
+                            return
+        raise ValueError(error)
+    elif suffix in (".epro", ".epro2"):
         with ZipFile(path) as archive:
-            require(any(not entry.is_dir() and entry.file_size for entry in archive.infolist()),
-                    "empty local reference archive")
+            for entry in archive.infolist():
+                ext = Path(entry.filename).suffix.lower()
+                if ext in (".esch2", ".epcb2"):
+                    with archive.open(entry) as stream:
+                        if design(stream, "SCH_PAGE" if ext == ".esch2" else "PCB"):
+                            return
+                if suffix == ".epro" and ext in (".esch", ".epcb"):
+                    with archive.open(entry) as stream:
+                        if any(line.startswith((b'["COMPONENT"', b'["WIRE"', b'["PAD"', b'["LINE"')) for line in stream):
+                            return
+        raise ValueError(error)
+    elif suffix == ".eprj2":
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            tables = {row[0].lower() for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            require("documents" in tables and db.execute("SELECT 1 FROM documents LIMIT 1").fetchone(), error)
+    elif suffix == ".kicad_pro":
+        index = json.loads(path.read_bytes())
+        require(isinstance(index, dict) and "meta" in index, error)
+        for ext in (".kicad_sch", ".kicad_pcb"):
+            doc = path.with_suffix(ext)
+            if companion(doc):
+                with doc.open("rb") as stream:
+                    if stream.read(256).lstrip().startswith(b"(" + ext[1:].encode()):
+                        return
+        raise ValueError(error)
+    elif suffix == ".prjpcb":
+        paths = re.findall(r"(?im)^DocumentPath=([^\r\n]+\.(?:SchDoc|PcbDoc))\s*$",
+                           path.read_text(encoding="utf-8-sig", errors="replace"))
+        require(any(companion(path.parent / doc) for doc in paths), error)
 
 
 def validate_reuse_plan(raw, *, plan_path, bom=None, project_dir=None):
@@ -1359,21 +1422,31 @@ def verify_artwork(archive,spec,parts):
         expected.update(part["smd_pads"])
         expected.subtract(exemptions)
     issues, warnings = [], []
-    diagnostics = issues if spec.get("require_outline_and_drill") is True else warnings
+    require(spec.get("require_outline_and_drill", True) is True, "outline and drill checks cannot be disabled")
     outlines = files.get(".gko", []) + files.get(".gm1", [])
     if not outlines:
-        diagnostics.append(["missing_outline_layer"])
+        issues.append(["missing_outline_layer"])
     for entry in outlines:
         if not closed_gerber_outline(archive.read(entry)):
-            diagnostics.append(["invalid_outline_layer", entry.filename])
+            issues.append(["invalid_outline_layer", entry.filename])
     drills = files.get(".drl", [])
     no_drill = spec.get("allow_no_drill") is True
+    if no_drill:
+        reason = spec.get("no_drill_reason")
+        require(clean_line(reason) and reason.strip(), "no_drill_reason required")
+        warnings.append(["no_drill_manual_review_required", reason])
+        for ref, component in spec["components"].items():
+            count = component.get("through_hole_pads", 0)
+            if type(count) is not int or count != 0:
+                issues.append(["no_drill_conflicts_with_through_hole_pads", ref])
     if not drills and not no_drill:
-        diagnostics.append(["missing_drill_file"])
+        issues.append(["missing_drill_file"])
     for entry in drills:
         status = drill_program_status(archive.read(entry))
+        if no_drill and status not in ("empty", "invalid"):
+            issues.append(["no_drill_conflicts_with_drill_program", entry.filename])
         if status == "invalid" or (status == "empty" and not no_drill):
-            diagnostics.append(["invalid_drill_file", entry.filename])
+            issues.append(["invalid_drill_file", entry.filename])
     for side,ext in [("top",".gtp"),("bottom",".gbp")]:
         layers_on_side = files.get(ext, [])
         try:

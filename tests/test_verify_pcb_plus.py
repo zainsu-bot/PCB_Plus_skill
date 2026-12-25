@@ -27,6 +27,9 @@ verify=importlib.util.module_from_spec(module_spec)
 module_spec.loader.exec_module(verify)
 
 
+PAGE = '{"type":"DOCHEAD"}||{"docType":"SCH_PAGE"}|\n{"type":"COMPONENT"}||{"x":1}|\n'
+
+
 class Checks(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -322,6 +325,7 @@ class Checks(unittest.TestCase):
         block["searches"].append(local)
         block["candidates"][0]["match"] = "high"
         with ZipFile(handoff / local["query"], "w") as archive:
+            archive.writestr("sch/Sheet/P1.esch2", PAGE)
             archive.writestr("project.json", '{"title":"owner export"}')
         plan_path.write_text(json.dumps(plan), encoding="utf8")
         summary = self.cli("check-reuse", plan=plan_path, bom=bom_path)
@@ -567,6 +571,26 @@ class Checks(unittest.TestCase):
                              results=links, capture=capture, excerpt=excerpt))
         return rows
 
+    def test_local_reference_content(self):
+        ref = self.data("board.eprj3", {"ref": "dummy"})
+        def validate():
+            verify.check_local_project(str(ref), self.root / "plan.json", None)
+        with self.assertRaisesRegex(ValueError, "project content"):
+            validate()
+        ref.write_text('{"format":"folder","name":"board","profile":{}}')
+        page = ref.parent / "sch" / "P1.esch2"
+        page.parent.mkdir()
+        page.write_text(PAGE.splitlines()[0])
+        with self.assertRaisesRegex(ValueError, "project content"):
+            validate()
+        page.write_text(PAGE)
+        validate()
+        ref = self.root / "demo.epro2"
+        with ZipFile(ref, "w") as z:
+            z.writestr("project.json", "{}")
+        with self.assertRaisesRegex(ValueError, "project content"):
+            validate()
+
     def test_reuse_project_evidence(self):
         url = "https://oshwhub.com/example/reference-board"
         block = dict(block="Monitor", refs=["U1"], level="level_3", selected_source="datasheet.pdf",
@@ -726,6 +750,7 @@ class Checks(unittest.TestCase):
         self.assertIn("invalid local reference project", invalid["error"])
         (self.root / "refs").mkdir()
         with ZipFile(self.root / "refs/vendor_evm.epro2", "w") as archive:
+            archive.writestr("sch/Sheet/P1.esch2", PAGE)
             archive.writestr("project.json", '{"title":"Vendor EVM"}')
         self.cli("check-reuse", True, plan=local_plan)
 
@@ -1232,11 +1257,17 @@ class Checks(unittest.TestCase):
                 return verify.verify_artwork(archive, dict(stackup=[], components={}, **options), [])
         expected = [["missing_outline_layer"], ["missing_drill_file"]]
         strict = {"require_outline_and_drill": True}
-        self.assertEqual(inspect({}), ([], expected))
+        self.assertEqual(inspect({}), (expected, []))
         self.assertEqual(inspect({}, **strict), (expected, []))
         invalid = [["invalid_outline_layer", "board.gko"], ["invalid_drill_file", "board.drl"]]
         self.assertEqual(inspect({"board.gko": b"", "board.drl": b""}, **strict), (invalid, []))
-        self.assertEqual(inspect({"board.gko": profile}, allow_no_drill=True, **strict), ([], []))
+        with self.assertRaisesRegex(ValueError, "no_drill_reason"):
+            inspect({"board.gko": profile}, allow_no_drill=True)
+        exemption = dict(allow_no_drill=True, no_drill_reason="Mechanical drawing rev C")
+        self.assertEqual(inspect({"board.gko": profile}, **exemption),
+                         ([], [["no_drill_manual_review_required", exemption["no_drill_reason"]]]))
+        self.assertIn(["no_drill_conflicts_with_drill_program", "board.drl"],
+                      inspect({"board.gko": profile, "board.drl": nc_header + b"X1Y1\nM30"}, **exemption)[0])
         self.assertFalse(verify.closed_gerber_outline(profile.replace(b"X0Y0D01*", b"")))
         self.assertFalse(verify.closed_gerber_outline(profile.replace(b"X100Y100", b"X200Y0")))
         self.assertTrue(verify.closed_gerber_outline(profile.split(b"X100Y0D01*")[0] + b"G75*G03X0Y0I50J0D01*M02*"))
@@ -1459,6 +1490,16 @@ class Checks(unittest.TestCase):
                     z.writestr("board"+ext,graphics if ext==".drl" else "%FSLAX25Y25*%\n"+graphics+"\nM02*")
             return self.cli("check-fab",ok,gerber=archive,bom=bom,cpl=cpl,spec=self.data("spec",spec),**extra)
         report=self.root/"verification.json"
+        drill = artwork.pop(".drl")
+        self.assertIn(["missing_drill_file"], check(False)["issues"])
+        spec.update(allow_no_drill=True, no_drill_reason="Mechanical drawing rev C")
+        spec["components"]["J1"]["through_hole_pads"] = 2
+        self.assertIn(["no_drill_conflicts_with_through_hole_pads", "J1"], check(False)["issues"])
+        del spec["allow_no_drill"], spec["no_drill_reason"], spec["components"]["J1"]["through_hole_pads"]
+        spec["require_outline_and_drill"] = False
+        self.assertIn("cannot be disabled", check(False)["error"])
+        del spec["require_outline_and_drill"]
+        artwork[".drl"] = drill
         single = artwork[".gtp"]
         second = "X40000Y40000D03*"
         first = "X20000Y20000D03*"

@@ -25,7 +25,7 @@
 第 3 步库冻结前，必须按板上的每个核心功能块输出《参考源采用清单》，并写入 `check-reuse`（及 `check-library --phase freeze` 的 `reuse` 字段）校验，未检索或漏项直接阻断冻结：
 
 - 每块必填 `block`、非空 `refs`（该块位号）、`searches`、`level`、`reason` 和 `selected_source`（仅 `none_found` 可省略来源）。先运行 `check-reuse --plan reuse.json --bom bom.json`。无 BOM 的预检无法核对元器件覆盖情况，冻结必须带 BOM。
-- 本地直接复用的路径相对于清单文件，必须指向现有非空工程文件（.epro、.epro2、.eprj2、.eprj3、.kicad_pro、.PrjPcb）或含唯一 .eprj3 索引的目录。冻结时检查其位于目标工程目录之外。仅凭 CBB 标识、手册、空文件或目标工程自身不能豁免。
+- 本地直接复用的路径相对于清单文件，必须指向现有非空工程文件（.epro、.epro2、.eprj2、.eprj3、.kicad_pro、.PrjPcb）或含唯一 .eprj3 索引的目录。冻结时检查其位于目标工程目录之外。文件夹工程须有配套设计文档，归档须含可识别的原理图或 PCB 内容。无法识别的版本先用原编辑器打开副本并导出完整文件夹工程。结构检查不能证明工程与目标相符，采用前仍须打开副本、核对器件和网络并留存读回。仅凭 CBB 标识、手册、空文件或目标工程自身不能豁免。
 - 先查立创站内（`source: oshwhub, route: internal`），再用搜索引擎限定域名（`source: oshwhub, route: site`，`query` 含独立词 `site:oshwhub.com`）。另查 `vendor_demo` 或 `github`。所有渠道记录实际 `source/query`。登录受限、验证码或超时标记 `status: blocked`，不得算作零命中。交负责人链接，补查成功后更新为 `ok`，或取得真实工程后走本地直接复用。
 - 两条立创渠道合计至少三类独立查询，每条记录 `kind`。① `model` 单搜一个块内完整 MPN，可加中英文双引号。所有功能块合计须覆盖 BOM 中 U、IC、Q 加数字的位号，各块逐一核对，其他关键元器件用 `key_refs` 补充（须属于 `refs`）。② `family` 单搜已查型号中的连续简称，不能与完整料号相同。③ `function` 搜整机功能或模块俗称，不夹带料号或已填简称。组合搜索可另作补充，不能代替独立查询。
 - 立创每条 `results` 列出项目 HTTPS 详情页，无命中填空数组。GitHub 和原厂候选也列入对应查询的 `results`。全部链接去重后逐一写入 `candidates`（无候选填空数组），记录 `url/match/analysis`。按型号、封装、功能、层数、工程可用性及验证记录说明适配范围与淘汰原因。对照时忽略 www、尾斜杠、查询串及片段。
